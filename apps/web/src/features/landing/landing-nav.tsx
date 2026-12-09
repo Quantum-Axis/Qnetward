@@ -22,7 +22,7 @@ import {
   UsersThree,
 } from "@phosphor-icons/react/dist/ssr";
 import type { Icon as PhIcon } from "@phosphor-icons/react/dist/lib/types";
-import { siCurl, siDiscord, siDocker, siExpress, siGithubactions, siGo, siNextdotjs, siNodedotjs, siOpenapiinitiative, siPython, siTelegram } from "simple-icons";
+import { siCurl, siDiscord, siDocker, siExpress, siGithubactions, siGo, siNextdotjs, siNodedotjs, siOpenapiinitiative, siPython, siTelegram } from "./brand-marks";
 import { QnetwardMark } from "./qnetward-mark";
 
 type MenuItem = { href: string; label: string; hint: string; icon: PhIcon; external?: boolean; download?: boolean };

@@ -17,7 +17,7 @@ import {
   siTimescale,
   siUbiquiti,
   type SimpleIcon,
-} from "simple-icons";
+} from "./brand-marks";
 
 // Logos are from Simple Icons (CC0). They show what Qnetward runs on or will integrate with;
 // they do not imply partnership or endorsement.

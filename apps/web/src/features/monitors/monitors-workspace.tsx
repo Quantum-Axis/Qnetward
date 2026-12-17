@@ -12,6 +12,9 @@ import type { Monitor, MonitorCheck, MonitorLocation, MonitorPayload, MonitorPro
 import { cn, formatDateTime } from "@/lib/utils";
 import { Field, PageHeader, Panel, RunStatus, StatStrip, Toggle } from "@/components/tools/probe-ui";
 import { useLiveInterval } from "@/lib/live";
+import { HeartbeatSetup, periodLabel, PeriodInput, runLabel, spanLabel } from "./heartbeat";
+import { httpDraft, httpOptions, HTTPOptionsFields } from "./http-options";
+import { slowestStage, TimingBreakdown } from "./timing";
 
 const MAX_MONITORS = 20;
 const RECENT_SLOTS = 30;
@@ -29,19 +32,26 @@ const monitorSchema = z
   .object({
     id: z.number().int().positive().optional(),
     name: z.string().trim().max(80, "80 characters at most").optional(),
-    protocol: z.enum(["http", "tcpping", "ping"]),
-    target: z.string().trim().min(1, "Target is required"),
+    protocol: z.enum(["http", "tcpping", "ping", "heartbeat"]),
+    target: z.string().trim(),
     port: z.preprocess((v) => (v === "" || v === null || Number.isNaN(v) ? undefined : Number(v)), z.number().int().optional()),
     expected_status: z.preprocess(
       (v) => (v === "" || v === null || Number.isNaN(v) ? undefined : Number(v)),
       z.number().int().min(100, "100 to 599").max(599, "100 to 599").optional(),
     ),
     interval_seconds: z.number().int(),
+    grace_seconds: z.number().int().min(0).max(7 * 86400, "7 days at most"),
     notify_email: z.union([z.literal(""), z.string().trim().email("Enter a valid email or leave it empty")]),
     enabled: z.boolean(),
     locations: z.array(z.number().int()).min(1, "Pick at least one place"),
   })
   .superRefine((value, ctx) => {
+    if (value.protocol === "heartbeat") {
+      if (!value.name) ctx.addIssue({ code: "custom", path: ["name"], message: "Name the job" });
+      if (value.interval_seconds < 60 || value.interval_seconds > 31 * 86400) ctx.addIssue({ code: "custom", path: ["interval_seconds"], message: "1 minute to 31 days" });
+      return;
+    }
+    if (!value.target) ctx.addIssue({ code: "custom", path: ["target"], message: "Target is required" });
     if (value.protocol === "tcpping" && (!value.port || value.port < 1 || value.port > 65535)) {
       ctx.addIssue({ code: "custom", path: ["port"], message: "Port 1 to 65535" });
     }
@@ -74,8 +84,9 @@ function monitorTarget(m: Pick<Monitor, "protocol" | "target" | "port">) {
 
 const protocolMeta: Record<MonitorProtocol, { label: string; short: string }> = {
   http: { label: "HTTP(S)", short: "HTTP" },
-  tcpping: { label: "TCP connect", short: "TCP" },
-  ping: { label: "ICMP ping", short: "ICMP" },
+  tcpping: { label: "TCP", short: "TCP" },
+  ping: { label: "Ping", short: "ICMP" },
+  heartbeat: { label: "Heartbeat", short: "Heartbeat" },
 };
 
 const TLS_WARN_DAYS = 14;
@@ -149,10 +160,12 @@ function fieldError(error: unknown) {
 }
 
 /** The last checks as a strip of bars, oldest on the left; empty slots stay faint. */
-function checkTitle(check: MonitorCheck) {
+function checkTitle(check: MonitorCheck, heartbeat: boolean) {
   const tries = check.attempts ?? 1;
   const parts = [formatDateTime(check.checked_at)];
-  if (check.ok) {
+  if (check.ok && heartbeat) {
+    parts.push(check.rtt_ms ? `finished after ${runLabel(check.rtt_ms)}` : "finished");
+  } else if (check.ok) {
     const loss = check.loss_percent ? `, ${check.loss_percent.toFixed(0)}% loss` : "";
     parts.push(`${check.status_code ? `${check.status_code}, ` : ""}${check.rtt_ms?.toFixed(check.status_code ? 0 : 1) ?? "—"} ms${loss}`);
     if (tries > 1) parts.push(`passed on try ${tries}`);
@@ -164,14 +177,14 @@ function checkTitle(check: MonitorCheck) {
   return parts.join(" · ");
 }
 
-function CheckStrip({ checks }: { checks: MonitorCheck[] }) {
+function CheckStrip({ checks, heartbeat }: { checks: MonitorCheck[]; heartbeat: boolean }) {
   const slots = Array.from({ length: RECENT_SLOTS }, (_, i) => checks[checks.length - RECENT_SLOTS + i] ?? null);
   return (
     <div className="flex h-6 items-stretch gap-[2px]" role="img" aria-label={`${checks.filter((c) => !c.ok).length} failed of the last ${checks.length} checks`}>
       {slots.map((check, i) => (
         <span
           key={i}
-          title={check ? checkTitle(check) : undefined}
+          title={check ? checkTitle(check, heartbeat) : undefined}
           className={cn(
             "min-w-0 flex-1 rounded-[2px]",
             !check ? "bg-white/[0.05]" : check.ok ? (check.loss_percent > 0 ? "bg-[#fbbf24]" : "bg-[#4ade80]/80") : check.maintenance ? "bg-[#60a5fa]/70" : "bg-[#ff3d7f]",
@@ -192,12 +205,13 @@ function monitorDefaults(editing: Monitor | null, email: string): MonitorFormInp
       port: editing.port ?? 443,
       expected_status: editing.expected_status ?? undefined,
       interval_seconds: editing.interval_seconds,
+      grace_seconds: editing.grace_seconds ?? 0,
       notify_email: editing.notify_email,
       enabled: editing.enabled,
       locations: editing.locations.length ? editing.locations.map((l) => l.agent_id) : [0],
     };
   }
-  return { id: undefined, name: "", protocol: "http", target: "", port: 443, expected_status: undefined, interval_seconds: 300, notify_email: email, enabled: true, locations: [0] };
+  return { id: undefined, name: "", protocol: "http", target: "", port: 443, expected_status: undefined, interval_seconds: 300, grace_seconds: 3600, notify_email: email, enabled: true, locations: [0] };
 }
 
 function monitorPayload(m: Monitor, overrides: Partial<MonitorPayload> = {}): MonitorPayload {
@@ -209,6 +223,7 @@ function monitorPayload(m: Monitor, overrides: Partial<MonitorPayload> = {}): Mo
     port: m.protocol === "tcpping" ? m.port ?? undefined : undefined,
     expected_status: m.protocol === "http" ? m.expected_status ?? undefined : undefined,
     interval_seconds: m.interval_seconds,
+    grace_seconds: m.protocol === "heartbeat" ? m.grace_seconds : undefined,
     notify_email: m.notify_email,
     enabled: m.enabled,
     locations: m.locations.map((l) => l.agent_id),
@@ -246,6 +261,9 @@ function MonitorForm({
   const port = useWatch({ control: form.control, name: "port" });
   const email = useWatch({ control: form.control, name: "notify_email" });
   const picked = useWatch({ control: form.control, name: "locations" }) ?? [0];
+  const grace = useWatch({ control: form.control, name: "grace_seconds" });
+  const [http, setHTTP] = useState(() => httpDraft(editing?.http));
+  const heartbeat = protocol === "heartbeat";
   const errors = form.formState.errors;
   const places = [{ id: 0, name: CLOUD, online: true }, ...agents.map((a) => ({ id: a.id, name: a.name, online: a.online }))];
   const pickedNames = places.filter((p) => picked.includes(p.id)).map((p) => p.name);
@@ -264,26 +282,34 @@ function MonitorForm({
           id: values.id,
           name: values.name?.trim() ?? "",
           protocol: values.protocol,
-          target: values.target,
+          target: values.protocol === "heartbeat" ? "" : values.target,
           port: values.protocol === "tcpping" ? values.port : undefined,
           expected_status: values.protocol === "http" ? values.expected_status : undefined,
           interval_seconds: values.interval_seconds,
+          grace_seconds: values.protocol === "heartbeat" ? values.grace_seconds : undefined,
+          http: values.protocol === "http" ? httpOptions(http) : undefined,
           notify_email: values.notify_email.trim(),
           enabled: values.enabled,
-          locations: values.locations,
+          locations: values.protocol === "heartbeat" ? undefined : values.locations,
         }),
       )}
     >
       <div>
         <span className="mb-1.5 block text-xs text-[var(--lp-muted)]">Check with</span>
-        <div className="grid h-9 grid-cols-3 rounded-lg border border-[var(--lp-border-strong)] bg-white/[0.03] p-1" role="radiogroup" aria-label="Check with">
-          {(["http", "tcpping", "ping"] as const).map((value) => (
+        <div className="grid h-9 grid-cols-4 rounded-lg border border-[var(--lp-border-strong)] bg-white/[0.03] p-1" role="radiogroup" aria-label="Check with">
+          {(["http", "tcpping", "ping", "heartbeat"] as const).map((value) => (
             <button
               key={value}
               type="button"
               role="radio"
               aria-checked={protocol === value}
-              onClick={() => form.setValue("protocol", value, { shouldValidate: form.formState.isSubmitted })}
+              onClick={() => {
+                form.setValue("protocol", value, { shouldValidate: form.formState.isSubmitted });
+                // A job runs daily as a rule; a check every few minutes.
+                const now = form.getValues("interval_seconds");
+                if (value === "heartbeat" && protocol !== "heartbeat") form.setValue("interval_seconds", 86400);
+                else if (value !== "heartbeat" && !intervals.some((o) => o.seconds === now)) form.setValue("interval_seconds", 300);
+              }}
               className={cn(
                 "rounded-md text-sm transition-colors",
                 protocol === value ? "bg-white/[0.08] text-[var(--lp-text)]" : "text-[var(--lp-muted)] hover:text-[var(--lp-text)]",
@@ -295,7 +321,26 @@ function MonitorForm({
         </div>
       </div>
 
-      <div className={cn("grid gap-3", protocol !== "ping" && "grid-cols-[minmax(0,1fr)_96px]")}>
+      {heartbeat ? (
+        <>
+          <p className="text-xs leading-relaxed text-[var(--lp-subtle)]">For backups, cron jobs, and scripts: the job calls an address when it finishes, and you are alerted when the call doesn&apos;t come.</p>
+          <Field label="Job" error={fieldError(errors.name)}>
+            <input id="monitor-name" className="h-9 w-full px-3" placeholder="Nightly backup" {...form.register("name")} />
+          </Field>
+          <div className="grid grid-cols-2 gap-3 [&>*]:min-w-0">
+            <div>
+              <PeriodInput label="Runs every" seconds={Number(interval)} onChange={(v) => form.setValue("interval_seconds", v, { shouldValidate: form.formState.isSubmitted })} />
+              {fieldError(errors.interval_seconds) ? <p className="mt-1 text-xs text-[#ff8fb3]">{fieldError(errors.interval_seconds)}</p> : null}
+            </div>
+            <div>
+              <PeriodInput label="May be late by" allowZero seconds={Number(grace)} onChange={(v) => form.setValue("grace_seconds", v, { shouldValidate: form.formState.isSubmitted })} />
+              {fieldError(errors.grace_seconds) ? <p className="mt-1 text-xs text-[#ff8fb3]">{fieldError(errors.grace_seconds)}</p> : null}
+            </div>
+          </div>
+        </>
+      ) : null}
+
+      <div className={cn("grid gap-3", protocol !== "ping" && "grid-cols-[minmax(0,1fr)_96px]", heartbeat && "hidden")}>
         <Field label={protocol === "http" ? "URL" : "Target"} error={fieldError(errors.target)}>
           <input
             id="monitor-target"
@@ -317,7 +362,9 @@ function MonitorForm({
         ) : null}
       </div>
 
-      {agents.length ? (
+      {protocol === "http" ? <HTTPOptionsFields value={http} onChange={setHTTP} /> : null}
+
+      {agents.length && !heartbeat ? (
         <div>
           <span className="mb-1.5 block text-xs text-[var(--lp-muted)]">Run from</span>
           <div className="grid gap-1 rounded-lg border border-[var(--lp-border-strong)] bg-white/[0.03] p-1" role="group" aria-label="Run from">
@@ -354,7 +401,7 @@ function MonitorForm({
         </div>
       ) : null}
 
-      <div>
+      <div className={cn(heartbeat && "hidden")}>
         <span className="mb-1.5 block text-xs text-[var(--lp-muted)]">Check every</span>
         <div className="grid grid-cols-3 gap-1 rounded-lg border border-[var(--lp-border-strong)] bg-white/[0.03] p-1 sm:grid-cols-6" role="radiogroup" aria-label="Check every">
           {intervals.map((option) => (
@@ -379,14 +426,27 @@ function MonitorForm({
         <input id="monitor-email" className="h-9 w-full px-3" placeholder="ops@example.com" {...form.register("notify_email")} />
       </Field>
 
-      <Field label="Name" hint="Optional. Defaults to the target." error={fieldError(errors.name)}>
-        <input id="monitor-name" className="h-9 w-full px-3" placeholder={where ?? "Public API"} {...form.register("name")} />
-      </Field>
+      {heartbeat ? null : (
+        <Field label="Name" hint="Optional. Defaults to the target." error={fieldError(errors.name)}>
+          <input id="monitor-name" className="h-9 w-full px-3" placeholder={where ?? "Public API"} {...form.register("name")} />
+        </Field>
+      )}
 
       <Toggle label="Monitor enabled" {...form.register("enabled")} />
 
       <p className="rounded-lg border border-[var(--lp-border)] bg-white/[0.02] px-3 py-2.5 text-xs leading-relaxed text-[var(--lp-muted)]">
-        {where ? (
+        {heartbeat ? (
+          <>
+            Alert when no call comes for <span className="text-[var(--lp-text)]">{spanLabel(Number(interval) || 0)}</span>
+            {Number(grace) ? (
+              <>
+                {" "}
+                and <span className="text-[var(--lp-text)]">{spanLabel(Number(grace))}</span>
+              </>
+            ) : null}
+            , or when the job says it failed. The clock starts with the first call{editing ? "." : "; you get the address after creating it."}
+          </>
+        ) : where ? (
           <>
             Every <span className="text-[var(--lp-text)]">{intervalLabel(Number(interval) || 300)}</span>
             {agents.length && pickedNames.length ? (
@@ -397,8 +457,9 @@ function MonitorForm({
             ,{" "}
             {protocol === "http" ? (
               <>
-                request <span className="lp-mono break-all text-[var(--lp-text)]">{where}</span>. Mark it down unless it answers with{" "}
-                <span className="text-[var(--lp-text)]">{expected ?? "a 2xx or 3xx status"}</span> within 10 seconds
+                {http.method === "GET" ? "request" : `send ${http.method} to`} <span className="lp-mono break-all text-[var(--lp-text)]">{where}</span>. Mark it down unless it answers with{" "}
+                <span className="text-[var(--lp-text)]">{expected ?? "a 2xx or 3xx status"}</span>
+                {http.checks.length && http.method !== "HEAD" ? ` and passes ${http.checks.length === 1 ? "the response check" : `${http.checks.length} response checks`}` : null} within 10 seconds
               </>
             ) : (
               <>
@@ -492,8 +553,13 @@ function MonitorRow({
   onDelete: () => void;
 }) {
   const [confirming, setConfirming] = useState(false);
+  const heartbeat = monitor.protocol === "heartbeat";
+  const http = monitor.protocol === "http";
+  // A heartbeat that was never called still needs its address installed.
+  const [open, setOpen] = useState(heartbeat && monitor.status === "pending");
   const state = monitorState(monitor);
-  const meta = stateMeta[state];
+  const meta = heartbeat && state === "pending" ? { ...stateMeta.pending, label: "Waiting for first call" } : stateMeta[state];
+  const mostly = http ? slowestStage(monitor.recent_checks) : null;
   const checked = relativeTime(monitor.last_checked_at);
   const since = relativeTime(monitor.last_status_change_at);
   const certDays = monitor.protocol === "http" ? daysUntil(monitor.tls_expires_at) : null;
@@ -516,28 +582,42 @@ function MonitorRow({
           </div>
           <p className="mt-1 text-sm text-[var(--lp-muted)]">
             <span className="text-[var(--lp-subtle)]">{protocolMeta[monitor.protocol].short}</span>
-            {monitor.name !== monitorTarget(monitor) ? (
+            {http && monitor.http?.method && monitor.http.method !== "GET" ? <span className="text-[var(--lp-subtle)]"> {monitor.http.method}</span> : null}
+            {!heartbeat && monitor.name !== monitorTarget(monitor) ? (
               <>
                 {" "}
                 <span className="lp-mono break-all text-[var(--lp-text)]">{monitorTarget(monitor)}</span>
               </>
             ) : null}
-            <span className="text-[var(--lp-subtle)]"> · every {intervalLabel(monitor.interval_seconds)}</span>
+            <span className="text-[var(--lp-subtle)]"> · every {heartbeat ? periodLabel(monitor.interval_seconds) : intervalLabel(monitor.interval_seconds)}</span>
+            {http && monitor.http?.checks?.length ? (
+              <span className="text-[var(--lp-subtle)]">
+                {" "}
+                · {monitor.http.checks.length} response {monitor.http.checks.length === 1 ? "check" : "checks"}
+              </span>
+            ) : null}
           </p>
           {monitor.locations.length > 1 || monitor.locations.some((l) => l.agent_id !== 0) ? (
             <LocationChips locations={monitor.locations} http={monitor.protocol === "http"} />
           ) : null}
           <div className="mt-3 grid grid-cols-1 items-center gap-x-4 gap-y-1.5 sm:grid-cols-[minmax(0,1fr)_auto]">
-            <CheckStrip checks={monitor.recent_checks} />
+            <CheckStrip checks={monitor.recent_checks} heartbeat={heartbeat} />
             <p className="lp-mono text-xs text-[var(--lp-muted)] sm:text-right">
               {formatUptime(monitor.uptime_24h)} <span className="text-[var(--lp-subtle)]">24h</span>
             </p>
           </div>
           <p className="mt-2 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-[var(--lp-subtle)]">
-            {checked ? <span title={formatDateTime(monitor.last_checked_at)}>Checked {checked}</span> : <span>Not checked yet</span>}
+            {heartbeat ? (
+              <span title={monitor.last_ping_at ? formatDateTime(monitor.last_ping_at) : undefined}>{monitor.last_ping_at ? `Last call ${relativeTime(monitor.last_ping_at)}` : "No call yet"}</span>
+            ) : checked ? (
+              <span title={formatDateTime(monitor.last_checked_at)}>Checked {checked}</span>
+            ) : (
+              <span>Not checked yet</span>
+            )}
+            {monitor.ping_started_at ? <span className="text-[#93c5fd]">Running for {relativeTime(monitor.ping_started_at)?.replace(" ago", "")}</span> : null}
             {state === "up" && monitor.last_status_code ? <span>{monitor.last_status_code}</span> : null}
             {state === "up" && typeof monitor.last_rtt_ms === "number" ? (
-              <span>{monitor.last_rtt_ms.toFixed(monitor.protocol === "http" ? 0 : 1)} ms</span>
+              <span>{heartbeat ? `Ran for ${runLabel(monitor.last_rtt_ms)}` : `${monitor.last_rtt_ms.toFixed(http ? 0 : 1)} ms${mostly ? `, ${mostly}` : ""}`}</span>
             ) : null}
             {certDays !== null ? (
               <span
@@ -559,11 +639,20 @@ function MonitorRow({
             {state === "down" && monitor.last_error ? <span className="max-w-full truncate text-[#ff8fb3]" title={monitor.last_error}>{monitor.last_error}</span> : null}
             {monitor.over_plan ? (
               <OverPlanNote what="monitors" />
-            ) : monitor.enabled ? (
+            ) : monitor.enabled && !heartbeat ? (
               <span title={formatDateTime(monitor.next_run_at)}>Next {relativeTime(monitor.next_run_at, true) ?? "soon"}</span>
+            ) : monitor.enabled && monitor.last_ping_at && state === "up" ? (
+              <span>Expected by {formatDateTime(monitor.next_run_at)}</span>
             ) : null}
             <span>{monitor.notify_email ? `Emails ${monitor.notify_email}` : "No emails"}</span>
+            {(heartbeat && monitor.heartbeat_url) || http ? (
+              <button type="button" aria-expanded={open} className="text-[var(--lp-muted)] underline-offset-2 hover:text-[var(--lp-text)] hover:underline" onClick={() => setOpen((v) => !v)}>
+                {heartbeat ? (open ? "Hide address" : "Show address") : open ? "Hide timing" : "Where the time goes"}
+              </button>
+            ) : null}
           </p>
+          {open && heartbeat && monitor.heartbeat_url ? <HeartbeatSetup url={monitor.heartbeat_url} /> : null}
+          {open && http ? <TimingBreakdown checks={monitor.recent_checks} /> : null}
         </div>
         <div className="flex shrink-0 items-center gap-1 max-sm:ml-5">
           <span className="mr-1" title={monitor.enabled ? "Pause monitor" : "Resume monitor"}>
@@ -580,7 +669,7 @@ function MonitorRow({
             </>
           ) : (
             <>
-              {monitor.enabled ? <RunNowButton id={monitor.id} name={monitor.name} /> : null}
+              {monitor.enabled && !heartbeat ? <RunNowButton id={monitor.id} name={monitor.name} /> : null}
               <button type="button" className="console-btn h-8 w-8 px-0 text-[var(--lp-muted)] hover:bg-white/[0.05] hover:text-[var(--lp-text)]" aria-label={`Edit ${monitor.name}`} onClick={onEdit}>
                 <Pencil className="h-3.5 w-3.5" />
               </button>
@@ -602,6 +691,8 @@ export function MonitorsWorkspace() {
   const [busyId, setBusyId] = useState<number | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [filter, setFilter] = useState<MonitorFilter>("all");
+  // Counts monitors created here, to start each one from an empty form.
+  const [created, setCreated] = useState(0);
 
   const sessionQuery = useQuery({ queryKey: ["session"], queryFn: () => apiRequest<SessionResponse>("/api/auth/session") });
   const liveInterval = useLiveInterval(15_000);
@@ -627,7 +718,9 @@ export function MonitorsWorkspace() {
   const save = useMutation({
     mutationFn: (payload: MonitorPayload) => apiRequest<Monitor>("/api/monitors", { method: "POST", body: JSON.stringify(payload) }),
     onSuccess: async (saved, payload) => {
-      setNotice({ type: "success", message: payload.id ? `Saved ${saved.name}.` : `Monitoring ${saved.name}. The first check runs within a few seconds.` });
+      const welcome = saved.protocol === "heartbeat" ? `Created ${saved.name}. Add its address to the job.` : `Monitoring ${saved.name}. The first check runs within a few seconds.`;
+      setNotice({ type: "success", message: payload.id ? `Saved ${saved.name}.` : welcome });
+      if (!payload.id) setCreated((n) => n + 1);
       setEditing(null);
       await refresh();
     },
@@ -674,7 +767,7 @@ export function MonitorsWorkspace() {
     return values.length ? values.reduce((a, b) => a + b, 0) / values.length : null;
   }, [monitors]);
   const nextRun = useMemo(
-    () => monitors.filter((m) => m.enabled).map((m) => m.next_run_at).sort()[0] ?? null,
+    () => monitors.filter((m) => m.enabled && m.protocol !== "heartbeat").map((m) => m.next_run_at).sort()[0] ?? null,
     [monitors],
   );
   // Down first, then waiting, up, and paused.
@@ -698,7 +791,7 @@ export function MonitorsWorkspace() {
     <div className="grid grid-cols-1 gap-5 [&>*]:min-w-0">
       <PageHeader
         title="Monitors"
-        description="Websites, APIs, and servers Qnetward checks on a schedule, around the clock. When three tries in a row fail, the monitor goes down and you get an email. HTTPS certificates are watched for expiry too."
+        description="Websites, APIs, servers, and scheduled jobs, watched around the clock. When three tries in a row fail, the monitor goes down and you get an email. HTTPS certificates are watched for expiry too."
         status={
           monitors.length ? (
             <RunStatus tone={counts.down ? "error" : "live"} label={counts.down ? `${counts.down} down` : "All monitors up"} />
@@ -771,7 +864,7 @@ export function MonitorsWorkspace() {
               <Radio className="h-5 w-5 text-[var(--lp-subtle)]" />
               <p className="mt-3 text-sm text-[var(--lp-muted)]">Nothing monitored yet</p>
               <p className="mt-1 max-w-sm text-xs text-[var(--lp-subtle)]">
-                Add a website, API, or server on the right. Checks keep running when this tab is closed.
+                Add a website, API, server, or scheduled job on the right. Checks keep running when this tab is closed.
               </p>
             </div>
           ) : visible.length === 0 ? (
@@ -816,7 +909,7 @@ export function MonitorsWorkspace() {
         >
           {/* Remount per monitor so defaultValues land in the inputs. */}
           <MonitorForm
-            key={`${editing?.id ?? "new"}:${sessionQuery.data?.user?.email ?? ""}`}
+            key={`${editing?.id ?? `new${created}`}:${sessionQuery.data?.user?.email ?? ""}`}
             editing={editing}
             defaultEmail={sessionQuery.data?.user?.email ?? ""}
             agents={agents}

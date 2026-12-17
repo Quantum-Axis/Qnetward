@@ -43,6 +43,7 @@ const guides: DocGroup[] = [
     title: "Monitoring",
     items: [
       { href: "/docs/guides/monitor-an-endpoint", label: "Monitor an API endpoint" },
+      { href: "/docs/guides/monitor-cron-jobs", label: "Watch backups and cron jobs" },
       { href: "/docs/guides/probes-in-ci", label: "Check a deploy from CI" },
     ],
   },

@@ -8,6 +8,18 @@ type Entry = { date: string; title: string; body: string; items: string[]; link?
 const entries: Entry[] = [
   {
     date: "2026-12-17",
+    title: "Monitors that look closer",
+    body: "Know that a page is right, not only up, and that last night's backup really ran.",
+    items: [
+      "Check that a response contains a text, or that a JSON value is what it should be",
+      "Custom methods, headers, and request bodies, with header values encrypted and never shown again",
+      "Heartbeat monitors for backups and cron jobs: the job calls an address, and you hear when it fails or stays silent",
+      "Every HTTP check split into DNS, connect, TLS, server, and download, beside what each usually takes",
+    ],
+    link: { href: "/docs/guides/monitor-cron-jobs", label: "Watch a cron job" },
+  },
+  {
+    date: "2026-12-17",
     title: "Alerts you can trust",
     body: "Fewer false alarms, quiet during planned work, and everyone can see who is on it.",
     items: [

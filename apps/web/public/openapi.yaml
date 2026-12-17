@@ -1505,6 +1505,74 @@ paths:
         '429':
           $ref: '#/components/responses/TooManyRequests'
       operationId: deleteMonitors
+  /api/heartbeat/{token}:
+    get:
+      tags:
+      - Monitors
+      summary: Report that a job finished
+      description: No authentication; the address is the secret. GET, HEAD, and POST all work. The next call is due one interval plus the grace period later.
+      security: []
+      parameters:
+      - name: token
+        in: path
+        required: true
+        description: The last part of the monitor's `heartbeat_url`.
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Recorded. `paused` is set when the monitor is paused and nothing was recorded.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  paused:
+                    type: boolean
+        '404':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      operationId: getHeartbeat
+  /api/heartbeat/{token}/{signal}:
+    get:
+      tags:
+      - Monitors
+      summary: Report a start, a failure, or an exit code
+      description: No authentication; the address is the secret. Exit code 0 is a success, anything else takes the monitor down at once.
+      security: []
+      parameters:
+      - name: token
+        in: path
+        required: true
+        description: The last part of the monitor's `heartbeat_url`.
+        schema:
+          type: string
+      - name: signal
+        in: path
+        required: true
+        description: One of `start`, `fail`, or an exit code from 0 to 255.
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Recorded. `paused` is set when the monitor is paused and nothing was recorded.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  paused:
+                    type: boolean
+        '404':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      operationId: getHeartbeatSignal
   /api/monitors/series:
     get:
       tags:
@@ -2470,7 +2538,6 @@ components:
       type: object
       required:
       - protocol
-      - target
       - interval_seconds
       properties:
         id:
@@ -2485,25 +2552,26 @@ components:
           - http
           - tcpping
           - ping
+          - heartbeat
         target:
           type: string
-          description: A URL for http, otherwise a host name or IP.
+          description: A URL for http, otherwise a host name or IP. Not used for heartbeat, which needs a name instead.
           example: https://api.example.com/health
         port:
           type: integer
           description: Required for tcpping.
         interval_seconds:
           type: integer
-          enum:
-          - 30
-          - 60
-          - 300
-          - 600
-          - 1800
-          - 3600
+          description: One of 30, 60, 300, 600, 1800, or 3600. For heartbeat, how often the job runs, from 60 to 2678400 (31 days).
+        grace_seconds:
+          type: integer
+          maximum: 604800
+          description: heartbeat only. How late the call may be. A new monitor starts with 300.
         expected_status:
           type: integer
           description: http only. Without it, any 2xx or 3xx is up.
+        http:
+          $ref: '#/components/schemas/HTTPOptions'
         notify_email:
           type: string
           description: Emailed when the monitor goes down or comes back. Empty for none.
@@ -2520,11 +2588,91 @@ components:
           type: integer
           deprecated: true
           description: Use locations. Runs the monitor from this one probe agent, or the servers when 0.
+    HTTPOptions:
+      type: object
+      description: http only. What to send and expect beyond a plain GET. Left out on update, a monitor keeps its settings; `{}` clears them.
+      properties:
+        method:
+          type: string
+          default: GET
+          enum:
+          - GET
+          - HEAD
+          - POST
+          - PUT
+          - PATCH
+          - DELETE
+        headers:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            required:
+            - name
+            properties:
+              name:
+                type: string
+              value:
+                type: string
+                description: Encrypted, and never returned. Send a header without it to keep the stored value.
+        body:
+          type: string
+          description: Up to 16 KB. Readable by everyone in the workspace.
+        checks:
+          type: array
+          maxItems: 10
+          description: All must pass on the first 1 MB of the response.
+          items:
+            type: object
+            required:
+            - kind
+            properties:
+              kind:
+                type: string
+                enum:
+                - contains
+                - not_contains
+                - json
+              path:
+                type: string
+                description: json only. Where the value is, like `data.items[0].status`.
+              op:
+                type: string
+                enum:
+                - equals
+                - not_equals
+                - contains
+                - greater
+                - less
+                - exists
+              value:
+                type: string
+      example:
+        method: POST
+        headers:
+        - name: Authorization
+          value: Bearer …
+        body: '{"query":"{ health }"}'
+        checks:
+        - kind: json
+          path: data.health
+          op: equals
+          value: ok
     Monitor:
       allOf:
       - $ref: '#/components/schemas/MonitorInput'
       - type: object
         properties:
+          heartbeat_url:
+            type: string
+            description: heartbeat only. What the job calls when it finishes. Keep it private.
+          last_ping_at:
+            type: string
+            format: date-time
+          ping_started_at:
+            type: string
+            format: date-time
+            description: Set while the job has said it started but not finished.
           status:
             type: string
             enum:
@@ -2600,6 +2748,21 @@ components:
                   type: integer
                 error:
                   type: string
+                timing:
+                  type: object
+                  description: http only. Where the time went, in milliseconds.
+                  properties:
+                    dns_ms:
+                      type: number
+                    connect_ms:
+                      type: number
+                    tls_ms:
+                      type: number
+                    wait_ms:
+                      type: number
+                      description: From the request until the server's first byte.
+                    download_ms:
+                      type: number
                 attempts:
                   type: integer
                   description: How many tries it took. A failed check is tried twice more, 5 and 10 seconds later, before it counts.

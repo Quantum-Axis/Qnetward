@@ -27,6 +27,9 @@ export default function GuidesHome() {
         <Card href="/docs/guides/monitor-an-endpoint" title="Monitor an API endpoint" icon={Radio}>
           Create a health check from code, read its uptime and response times, and run it on demand.
         </Card>
+        <Card href="/docs/guides/monitor-cron-jobs" title="Watch backups and cron jobs" icon={Radio}>
+          Have a scheduled job report when it finishes, and hear about it when it doesn&apos;t.
+        </Card>
         <Card href="/docs/guides/probes-in-ci" title="Check a deploy from CI" icon={Activity}>
           After each deploy, probe the new service from outside and fail the pipeline if it isn&apos;t answering.
         </Card>

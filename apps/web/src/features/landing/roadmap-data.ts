@@ -58,6 +58,7 @@ export const roadmap: RoadmapPhase[] = [
       { name: "Public status pages", status: "shipped" },
       { name: "Probe agents for private networks", status: "shipped" },
       { name: "Monitors from several locations", status: "shipped" },
+      { name: "Response checks and cron job monitoring", status: "shipped" },
       { name: "Live updates across the console", status: "shipped" },
     ],
   },

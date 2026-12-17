@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"qnetward/internal/engine/httpcheck"
 )
 
 var (
@@ -17,10 +20,24 @@ var (
 	ErrMonitorLimit     = errors.New("this workspace has reached its plan's monitor limit")
 	ErrMonitorDuplicate = errors.New("this target is already monitored")
 	ErrMonitorAgent     = errors.New("that agent isn't in this workspace")
+	// ErrPingArrived means a heartbeat was pinged just as it was about to be
+	// recorded as missed.
+	ErrPingArrived = errors.New("the ping arrived after all")
 )
 
 // MonitorIntervals are the check intervals a monitor can use, in seconds.
 var MonitorIntervals = []int{30, 60, 300, 600, 1800, 3600}
+
+// How often a heartbeat can be expected, and how late it may be.
+const (
+	MinHeartbeatPeriod = time.Minute
+	MaxHeartbeatPeriod = 31 * 24 * time.Hour
+	MaxHeartbeatGrace  = 7 * 24 * time.Hour
+)
+
+// HTTPOptionsAgentVersion is the first agent that can send custom requests and
+// check responses.
+const HTTPOptionsAgentVersion = "0.7.0"
 
 // monitorRecentChecks is how many checks the list returns per monitor.
 const monitorRecentChecks = 30
@@ -47,6 +64,18 @@ type Monitor struct {
 	ExpectedStatus     *int       `json:"expected_status,omitempty"`
 	LastStatusCode     *int       `json:"last_status_code,omitempty"`
 	TLSExpiresAt       *time.Time `json:"tls_expires_at,omitempty"`
+	// HTTP is what an http monitor sends and expects beyond a plain GET, with
+	// header values left out. HTTPHeaders holds those, sealed.
+	HTTP        *httpcheck.Options `json:"http,omitempty"`
+	HTTPHeaders string             `json:"-"`
+	// GraceSeconds is how late a heartbeat may be before it counts as missed.
+	GraceSeconds   int    `json:"grace_seconds,omitempty"`
+	HeartbeatToken string `json:"-"`
+	// HeartbeatURL is what the job calls; the API fills it in.
+	HeartbeatURL string     `json:"heartbeat_url,omitempty"`
+	LastPingAt   *time.Time `json:"last_ping_at,omitempty"`
+	// PingStartedAt is set while the job has said it started but not finished.
+	PingStartedAt *time.Time `json:"ping_started_at,omitempty"`
 	// Cloud says the server is one of the places the monitor runs from.
 	Cloud bool `json:"-"`
 	// CloudDown says the server's own last check of it failed.
@@ -84,6 +113,11 @@ type MonitorCheck struct {
 	Attempts int `json:"attempts"`
 	// Maintenance is set when it ran during planned maintenance.
 	Maintenance bool `json:"maintenance,omitempty"`
+	// Timing is where an HTTP check's time went.
+	Timing *httpcheck.Timing `json:"timing,omitempty"`
+	// Ping marks a call from a heartbeat's job, and Missed the lack of one.
+	Ping   bool `json:"-"`
+	Missed bool `json:"-"`
 }
 
 // MonitorLocation is one place a monitor runs from and what it last saw.
@@ -121,7 +155,8 @@ type MonitorOutcome struct {
 const monitorColumns = `id, workspace_id, COALESCE(user_id, 0), name, protocol, target, port,
 	interval_seconds, notify_email, enabled, status, last_checked_at,
 	last_status_change_at, last_rtt_ms, last_error, next_run_at, created_at,
-	expected_status, last_status_code, tls_expires_at, cloud`
+	expected_status, last_status_code, tls_expires_at, cloud,
+	http_options, http_headers, grace_seconds, COALESCE(heartbeat_token, ''), last_ping_at, ping_started_at`
 
 // SaveMonitor creates a monitor, or updates one in the same workspace. A new
 // or re-pointed monitor is checked right away. limit caps how many monitors
@@ -152,13 +187,32 @@ func (s *Store) SaveMonitor(ctx context.Context, m Monitor, limit int) (Monitor,
 		if id == 0 {
 			continue
 		}
-		var found bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM probe_agents WHERE id = $1 AND workspace_id = $2)`, id, m.WorkspaceID).Scan(&found); err != nil {
-			return Monitor{}, err
-		}
-		if !found {
+		var name, version string
+		err := tx.QueryRowContext(ctx, `SELECT name, version FROM probe_agents WHERE id = $1 AND workspace_id = $2`, id, m.WorkspaceID).Scan(&name, &version)
+		if errors.Is(err, sql.ErrNoRows) {
 			return Monitor{}, ErrMonitorAgent
 		}
+		if err != nil {
+			return Monitor{}, err
+		}
+		if m.HTTP != nil && version != "" && !VersionAtLeast(version, HTTPOptionsAgentVersion) {
+			return Monitor{}, fmt.Errorf("%s runs agent %s; update it to %s to send custom requests or check responses from there", name, version, HTTPOptionsAgentVersion)
+		}
+	}
+	var options any
+	if m.HTTP != nil {
+		raw, err := json.Marshal(m.HTTP.WithoutValues())
+		if err != nil {
+			return Monitor{}, err
+		}
+		options = string(raw)
+	}
+	var token any
+	if m.Protocol == "heartbeat" {
+		if m.HeartbeatToken == "" {
+			return Monitor{}, errors.New("a heartbeat needs a token")
+		}
+		token = m.HeartbeatToken
 	}
 
 	var saved Monitor
@@ -173,10 +227,10 @@ func (s *Store) SaveMonitor(ctx context.Context, m Monitor, limit int) (Monitor,
 			}
 		}
 		err = scanMonitor(tx.QueryRowContext(ctx, `
-			INSERT INTO monitors (workspace_id, user_id, name, protocol, target, port, interval_seconds, notify_email, enabled, expected_status)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			INSERT INTO monitors (workspace_id, user_id, name, protocol, target, port, interval_seconds, notify_email, enabled, expected_status, http_options, http_headers, grace_seconds, heartbeat_token)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 			RETURNING `+monitorColumns,
-			m.WorkspaceID, nullableID(m.UserID), m.Name, m.Protocol, m.Target, m.Port, m.IntervalSeconds, m.NotifyEmail, m.Enabled, m.ExpectedStatus,
+			m.WorkspaceID, nullableID(m.UserID), m.Name, m.Protocol, m.Target, m.Port, m.IntervalSeconds, m.NotifyEmail, m.Enabled, m.ExpectedStatus, options, m.HTTPHeaders, m.GraceSeconds, token,
 		), &saved)
 	} else {
 		// Pointing a monitor somewhere else discards the old target's status.
@@ -191,9 +245,21 @@ func (s *Store) SaveMonitor(ctx context.Context, m Monitor, limit int) (Monitor,
 				last_status_code = CASE WHEN protocol = $3 AND target = $4 AND port IS NOT DISTINCT FROM $5 THEN last_status_code END,
 				tls_expires_at = CASE WHEN protocol = $3 AND target = $4 AND port IS NOT DISTINCT FROM $5 THEN tls_expires_at END,
 				next_run_at = CASE
-					WHEN protocol = $3 AND target = $4 AND port IS NOT DISTINCT FROM $5 AND (enabled OR NOT $9) THEN next_run_at
+					-- A resumed heartbeat gets a full period before it's missed.
+					WHEN $3 = 'heartbeat' AND protocol = $3 AND $9 AND NOT enabled THEN NOW() + make_interval(secs => $7::int + $13::int)
+					WHEN $3 = 'heartbeat' AND protocol = $3 AND (interval_seconds <> $7 OR grace_seconds <> $13)
+						THEN COALESCE(last_ping_at, NOW()) + make_interval(secs => $7::int + $13::int)
+					WHEN protocol = $3 AND target = $4 AND port IS NOT DISTINCT FROM $5 AND (enabled OR NOT $9)
+						AND http_options IS NOT DISTINCT FROM $11::jsonb AND http_headers = $12 THEN next_run_at
 					ELSE NOW()
 				END,
+				last_ping_at = CASE WHEN protocol = $3 THEN last_ping_at END,
+				ping_started_at = CASE WHEN protocol = $3 THEN ping_started_at END,
+				-- The address a job already calls stays the same.
+				heartbeat_token = CASE WHEN $14::text IS NULL THEN NULL ELSE COALESCE(heartbeat_token, $14) END,
+				http_options = $11::jsonb,
+				http_headers = $12,
+				grace_seconds = $13,
 				name = $6,
 				protocol = $3,
 				target = $4,
@@ -204,7 +270,7 @@ func (s *Store) SaveMonitor(ctx context.Context, m Monitor, limit int) (Monitor,
 				expected_status = $10
 			WHERE id = $1 AND workspace_id = $2
 			RETURNING `+monitorColumns,
-			m.ID, m.WorkspaceID, m.Protocol, m.Target, m.Port, m.Name, m.IntervalSeconds, m.NotifyEmail, m.Enabled, m.ExpectedStatus,
+			m.ID, m.WorkspaceID, m.Protocol, m.Target, m.Port, m.Name, m.IntervalSeconds, m.NotifyEmail, m.Enabled, m.ExpectedStatus, options, m.HTTPHeaders, m.GraceSeconds, token,
 		), &saved)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
@@ -425,7 +491,7 @@ func (s *Store) ListMonitors(ctx context.Context, workspaceID int64) ([]Monitor,
 	uptime.Close()
 
 	checks, err := tx.QueryContext(ctx, `
-		SELECT monitor_id, checked_at, ok, rtt_ms, loss_percent, status_code, error, agent_id, attempts, maintenance
+		SELECT monitor_id, checked_at, ok, rtt_ms, loss_percent, status_code, error, agent_id, attempts, maintenance, dns_ms, connect_ms, tls_ms, wait_ms, download_ms
 		FROM (
 			SELECT *, ROW_NUMBER() OVER (PARTITION BY monitor_id ORDER BY checked_at DESC) AS n
 			FROM monitor_checks
@@ -443,8 +509,12 @@ func (s *Store) ListMonitors(ctx context.Context, workspaceID int64) ([]Monitor,
 		var c MonitorCheck
 		var rtt sql.NullFloat64
 		var code, agent sql.NullInt64
-		if err := checks.Scan(&id, &c.CheckedAt, &c.OK, &rtt, &c.LossPercent, &code, &c.Error, &agent, &c.Attempts, &c.Maintenance); err != nil {
+		var t [5]sql.NullFloat64
+		if err := checks.Scan(&id, &c.CheckedAt, &c.OK, &rtt, &c.LossPercent, &code, &c.Error, &agent, &c.Attempts, &c.Maintenance, &t[0], &t[1], &t[2], &t[3], &t[4]); err != nil {
 			return nil, err
+		}
+		if t[3].Valid {
+			c.Timing = &httpcheck.Timing{DNS: t[0].Float64, Connect: t[1].Float64, TLS: t[2].Float64, Wait: t[3].Float64, Download: t[4].Float64}
 		}
 		c.StatusCode = nullIntPtr(code)
 		if agent.Valid {
@@ -496,6 +566,8 @@ func (s *Store) ClaimDueMonitors(ctx context.Context, limit int) ([]Monitor, err
 		WHERE m.id IN (
 			SELECT id FROM monitors
 			WHERE enabled AND cloud AND next_run_at <= NOW()
+				-- A heartbeat isn't late until its job has called once.
+				AND (protocol <> 'heartbeat' OR last_ping_at IS NOT NULL)
 				AND `+withinPlanSQL("id", "monitors", "t.enabled", monitorCap)+`
 			ORDER BY next_run_at
 			LIMIT $1
@@ -534,15 +606,18 @@ func (s *Store) RecordMonitorCheck(ctx context.Context, m Monitor, check Monitor
 	defer func() { _ = tx.Rollback() }()
 
 	var out MonitorOutcome
-	var warned sql.NullTime
+	var warned, lastPing sql.NullTime
 	var told, quiet bool
-	err = tx.QueryRowContext(ctx, `SELECT m.status, m.tls_warned_expiry, m.told_down, `+monitorInMaintenanceSQL("m.workspace_id", "m.id", "")+`
-		FROM monitors m WHERE m.id = $1 FOR UPDATE OF m`, m.ID).Scan(&out.Previous, &warned, &told, &quiet)
+	err = tx.QueryRowContext(ctx, `SELECT m.status, m.tls_warned_expiry, m.told_down, m.last_ping_at, `+monitorInMaintenanceSQL("m.workspace_id", "m.id", "")+`
+		FROM monitors m WHERE m.id = $1 FOR UPDATE OF m`, m.ID).Scan(&out.Previous, &warned, &told, &lastPing, &quiet)
 	if errors.Is(err, sql.ErrNoRows) {
 		return MonitorOutcome{}, ErrMonitorNotFound
 	}
 	if err != nil {
 		return MonitorOutcome{}, err
+	}
+	if check.Missed && lastPing.Valid && (m.LastPingAt == nil || lastPing.Time.After(*m.LastPingAt)) {
+		return MonitorOutcome{}, ErrPingArrived
 	}
 
 	seen := "down"
@@ -561,10 +636,16 @@ func (s *Store) RecordMonitorCheck(ctx context.Context, m Monitor, check Monitor
 		return MonitorOutcome{}, ErrMonitorNotFound
 	}
 
+	var timing [5]any
+	if t := check.Timing; t != nil {
+		timing = [5]any{t.DNS, t.Connect, t.TLS, t.Wait, t.Download}
+	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO monitor_checks (monitor_id, workspace_id, checked_at, ok, rtt_ms, loss_percent, status_code, error, agent_id, attempts, maintenance)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-	`, m.ID, m.WorkspaceID, check.CheckedAt.UTC(), check.OK, check.RttMs, check.LossPercent, check.StatusCode, check.Error, check.AgentID, min(max(check.Attempts, 1), 10), quiet); err != nil {
+		INSERT INTO monitor_checks (monitor_id, workspace_id, checked_at, ok, rtt_ms, loss_percent, status_code, error, agent_id, attempts, maintenance,
+			dns_ms, connect_ms, tls_ms, wait_ms, download_ms)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+	`, m.ID, m.WorkspaceID, check.CheckedAt.UTC(), check.OK, check.RttMs, check.LossPercent, check.StatusCode, check.Error, check.AgentID, min(max(check.Attempts, 1), 10), quiet,
+		timing[0], timing[1], timing[2], timing[3], timing[4]); err != nil {
 		return MonitorOutcome{}, err
 	}
 
@@ -621,7 +702,66 @@ func (s *Store) RecordMonitorCheck(ctx context.Context, m Monitor, check Monitor
 	`, m.ID, out.Status, check.CheckedAt.UTC(), check.RttMs, check.Error, check.StatusCode, check.TLSExpiresAt, warnedExpiry, adopt, told); err != nil {
 		return MonitorOutcome{}, err
 	}
+	if check.Ping {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE monitors SET last_ping_at = $2, ping_started_at = NULL,
+				next_run_at = $2::timestamptz + make_interval(secs => interval_seconds + grace_seconds)
+			WHERE id = $1`, m.ID, check.CheckedAt.UTC()); err != nil {
+			return MonitorOutcome{}, err
+		}
+	}
 	return out, tx.Commit()
+}
+
+// MonitorByHeartbeat finds the monitor a heartbeat address belongs to. It
+// looks across workspaces, as the login role.
+func (s *Store) MonitorByHeartbeat(ctx context.Context, token string) (Monitor, error) {
+	if s == nil {
+		return Monitor{}, errors.New("store is not available")
+	}
+	var m Monitor
+	err := scanMonitor(s.db.QueryRowContext(ctx, `SELECT `+monitorColumns+` FROM monitors WHERE heartbeat_token = $1`, token), &m)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Monitor{}, ErrMonitorNotFound
+	}
+	return m, err
+}
+
+// StartHeartbeat notes that a heartbeat's job began, so its finish can be timed.
+func (s *Store) StartHeartbeat(ctx context.Context, m Monitor) error {
+	if s == nil {
+		return errors.New("store is not available")
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE monitors SET ping_started_at = NOW() WHERE id = $1 AND workspace_id = $2`, m.ID, m.WorkspaceID)
+	return err
+}
+
+// GetMonitor returns one monitor without its checks or locations.
+func (s *Store) GetMonitor(ctx context.Context, workspaceID, monitorID int64) (Monitor, error) {
+	if s == nil {
+		return Monitor{}, errors.New("store is not available")
+	}
+	tx, err := s.beginWorkspaceTx(ctx, workspaceID)
+	if err != nil {
+		return Monitor{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var m Monitor
+	err = scanMonitor(tx.QueryRowContext(ctx, `SELECT `+monitorColumns+` FROM monitors WHERE id = $1 AND workspace_id = $2`, monitorID, workspaceID), &m)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Monitor{}, ErrMonitorNotFound
+	}
+	return m, err
+}
+
+// VersionAtLeast compares dotted versions such as 0.7.0.
+func VersionAtLeast(version, want string) bool {
+	var a, b [3]int
+	if n, _ := fmt.Sscanf(strings.TrimPrefix(version, "v"), "%d.%d.%d", &a[0], &a[1], &a[2]); n == 0 {
+		return false
+	}
+	_, _ = fmt.Sscanf(want, "%d.%d.%d", &b[0], &b[1], &b[2])
+	return slices.Compare(a[:], b[:]) >= 0
 }
 
 // PruneMonitorChecks deletes checks older than the cutoff, across workspaces.
@@ -651,8 +791,17 @@ func validateMonitor(m *Monitor) error {
 		if !strings.HasPrefix(m.Target, "http://") && !strings.HasPrefix(m.Target, "https://") {
 			return errors.New("target must be an http:// or https:// URL")
 		}
+	case "heartbeat":
+		m.Port = nil
+		m.Target = "heartbeat"
+		if strings.TrimSpace(m.Name) == "" {
+			return errors.New("name the job this heartbeat is for")
+		}
 	default:
-		return errors.New("protocol must be ping, tcpping, or http")
+		return errors.New("protocol must be ping, tcpping, http, or heartbeat")
+	}
+	if m.Protocol != "http" || m.HTTP.IsZero() {
+		m.HTTP, m.HTTPHeaders = nil, ""
 	}
 	if m.Protocol != "http" {
 		m.ExpectedStatus = nil
@@ -672,15 +821,18 @@ func validateMonitor(m *Monitor) error {
 	if len(m.Name) > 80 {
 		return errors.New("name must be 80 characters or fewer")
 	}
-	validInterval := false
-	for _, v := range MonitorIntervals {
-		if m.IntervalSeconds == v {
-			validInterval = true
-			break
+	if m.Protocol == "heartbeat" {
+		if period := time.Duration(m.IntervalSeconds) * time.Second; period < MinHeartbeatPeriod || period > MaxHeartbeatPeriod {
+			return errors.New("expect a heartbeat somewhere between every minute and every 31 days")
 		}
-	}
-	if !validInterval {
-		return fmt.Errorf("interval must be one of %v seconds", MonitorIntervals)
+		if grace := time.Duration(m.GraceSeconds) * time.Second; grace < 0 || grace > MaxHeartbeatGrace {
+			return errors.New("a heartbeat can be up to 7 days late")
+		}
+	} else {
+		m.GraceSeconds = 0
+		if !slices.Contains(MonitorIntervals, m.IntervalSeconds) {
+			return fmt.Errorf("interval must be one of %v seconds", MonitorIntervals)
+		}
 	}
 	m.NotifyEmail = strings.TrimSpace(m.NotifyEmail)
 	if m.NotifyEmail != "" {
@@ -702,14 +854,30 @@ func scanMonitor(scanner monitorScanner, m *Monitor) error {
 	var lastChecked, lastChange sql.NullTime
 	var lastRtt sql.NullFloat64
 	var expected, lastCode sql.NullInt64
-	var tlsExpires sql.NullTime
+	var tlsExpires, lastPing, pingStarted sql.NullTime
+	var options []byte
 	if err := scanner.Scan(
 		&m.ID, &m.WorkspaceID, &m.UserID, &m.Name, &m.Protocol, &m.Target, &port,
 		&m.IntervalSeconds, &m.NotifyEmail, &m.Enabled, &m.Status, &lastChecked,
 		&lastChange, &lastRtt, &m.LastError, &m.NextRunAt, &m.CreatedAt,
 		&expected, &lastCode, &tlsExpires, &m.Cloud,
+		&options, &m.HTTPHeaders, &m.GraceSeconds, &m.HeartbeatToken, &lastPing, &pingStarted,
 	); err != nil {
 		return err
+	}
+	m.HTTP = nil
+	if len(options) > 0 {
+		m.HTTP = &httpcheck.Options{}
+		if err := json.Unmarshal(options, m.HTTP); err != nil {
+			return err
+		}
+	}
+	m.LastPingAt, m.PingStartedAt = nil, nil
+	if lastPing.Valid {
+		m.LastPingAt = &lastPing.Time
+	}
+	if pingStarted.Valid {
+		m.PingStartedAt = &pingStarted.Time
 	}
 	m.ExpectedStatus = nullIntPtr(expected)
 	m.LastStatusCode = nullIntPtr(lastCode)

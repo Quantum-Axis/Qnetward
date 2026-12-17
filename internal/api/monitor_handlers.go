@@ -44,6 +44,11 @@ type monitorRequest struct {
 	NotifyEmail     string `json:"notify_email"`
 	Enabled         *bool  `json:"enabled,omitempty"`
 	ExpectedStatus  *int   `json:"expected_status,omitempty"`
+	// HTTP customizes an http monitor. Left out, an existing one keeps its
+	// settings. A header sent without a value keeps the stored one.
+	HTTP *httpcheck.Options `json:"http,omitempty"`
+	// GraceSeconds is how late a heartbeat may be.
+	GraceSeconds *int `json:"grace_seconds,omitempty"`
 	// Locations are the places to run from: 0 for Qnetward's servers, or a
 	// probe agent's id. Left out, a new monitor runs from the servers and an
 	// existing one keeps its places.
@@ -67,6 +72,7 @@ func (srv *Server) handleMonitors(w http.ResponseWriter, r *http.Request) {
 			over := overPlan(len(monitors), func(i int) (int64, bool) { return monitors[i].ID, monitors[i].Enabled }, user.Plan.Limits.Monitors)
 			for i := range monitors {
 				monitors[i].OverPlan = over[i]
+				srv.fillHeartbeatURL(&monitors[i])
 			}
 		}
 		if err != nil {
@@ -91,6 +97,14 @@ func (srv *Server) handleMonitors(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
+		if err := srv.completeMonitor(ctx, &monitor, req); err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, store.ErrMonitorNotFound) {
+				status = http.StatusNotFound
+			}
+			writeJSON(w, status, apiError{Error: err.Error()})
+			return
+		}
 		saved, err := srv.store.SaveMonitor(ctx, monitor, user.Plan.Limits.Monitors)
 		if err != nil {
 			switch {
@@ -109,8 +123,12 @@ func (srv *Server) handleMonitors(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusCreated
 			action = "monitor.created"
 		}
-		srv.recordAudit(r, user.WorkspaceID, user.User, action, idTarget("monitor", saved.ID, saved.Name),
-			map[string]any{"target": monitorTargetLabel(saved), "protocol": saved.Protocol, "interval_seconds": saved.IntervalSeconds, "enabled": saved.Enabled})
+		details := map[string]any{"target": monitorTargetLabel(saved), "protocol": saved.Protocol, "interval_seconds": saved.IntervalSeconds, "enabled": saved.Enabled}
+		if saved.HTTP != nil {
+			details["method"], details["headers"], details["response_checks"] = saved.HTTP.Method, len(saved.HTTP.Headers), len(saved.HTTP.Checks)
+		}
+		srv.recordAudit(r, user.WorkspaceID, user.User, action, idTarget("monitor", saved.ID, saved.Name), details)
+		srv.fillHeartbeatURL(&saved)
 		writeJSON(w, status, saved)
 	case http.MethodDelete:
 		if !srv.isAllowedRequestOrigin(r) {
@@ -215,6 +233,11 @@ func normalizeMonitorRequest(user actor, req monitorRequest) (store.Monitor, err
 		m.LocationIDs = []int64{max(*req.AgentID, 0)}
 	}
 
+	if protocol == "heartbeat" {
+		// The job calls us, so there is nothing to run anywhere.
+		m.LocationIDs = []int64{0}
+		return m, nil
+	}
 	if protocol == "http" {
 		target, err := httpcheck.NormalizeURL(req.Target)
 		if err != nil {
@@ -351,6 +374,10 @@ func (srv *Server) checkMonitor(ctx context.Context, m store.Monitor) {
 // tries. A failure is tried again before it counts, unless the last check from
 // here failed too.
 func (srv *Server) checkMonitorPausing(ctx context.Context, m store.Monitor, wait func(time.Duration) bool) {
+	if m.Protocol == "heartbeat" {
+		srv.missedHeartbeat(m)
+		return
+	}
 	var check store.MonitorCheck
 	var summary *report.Summary
 	delays := monitorRecheck
@@ -477,15 +504,25 @@ func (srv *Server) runProbeCheck(ctx context.Context, m store.Monitor) (store.Mo
 	return check, &rep.Summary
 }
 
-// runHTTPCheck fetches the URL once. It is up when the final response, after
-// redirects, has the expected status, or any 2xx or 3xx when none is set.
+// runHTTPCheck requests the URL once. It is up when the final response, after
+// redirects, has the expected status, or any 2xx or 3xx when none is set, and
+// passes the monitor's response checks.
 func (srv *Server) runHTTPCheck(ctx context.Context, m store.Monitor) store.MonitorCheck {
+	options, err := srv.openHTTPOptions(m)
+	if err != nil {
+		return store.MonitorCheck{CheckedAt: time.Now(), LossPercent: 100, Error: err.Error()}
+	}
 	res, err := httpcheck.Run(ctx, m.Target, httpcheck.Config{
-		Timeout:     monitorHTTPTimeout,
-		DialControl: srv.targetPolicy.DialControl(),
-		RootCAs:     srv.monitorRootCAs,
+		Timeout:        monitorHTTPTimeout,
+		DialControl:    srv.targetPolicy.DialControl(),
+		RootCAs:        srv.monitorRootCAs,
+		ExpectedStatus: m.ExpectedStatus,
+		Options:        options,
 	})
 	check := store.MonitorCheck{CheckedAt: time.Now(), LossPercent: 100}
+	if res.Timing != (httpcheck.Timing{}) {
+		check.Timing = &res.Timing
+	}
 	if err != nil {
 		check.Error = err.Error()
 		return check
@@ -495,24 +532,13 @@ func (srv *Server) runHTTPCheck(ctx context.Context, m store.Monitor) store.Moni
 	check.StatusCode = &code
 	check.RttMs = &ms
 	check.TLSExpiresAt = res.TLSExpiresAt
-	if httpStatusMatches(code, m.ExpectedStatus) {
-		check.OK = true
-		check.LossPercent = 0
+	if res.Problem != nil {
+		check.Error = res.Problem.Error()
 		return check
 	}
-	if m.ExpectedStatus != nil {
-		check.Error = fmt.Sprintf("returned %d, expected %d", code, *m.ExpectedStatus)
-	} else {
-		check.Error = fmt.Sprintf("returned %d %s", code, http.StatusText(code))
-	}
+	check.OK = true
+	check.LossPercent = 0
 	return check
-}
-
-func httpStatusMatches(code int, expected *int) bool {
-	if expected != nil {
-		return code == *expected
-	}
-	return code >= 200 && code < 400
 }
 
 func monitorPort(m store.Monitor) int {
@@ -523,6 +549,9 @@ func monitorPort(m store.Monitor) int {
 }
 
 func monitorTargetLabel(m store.Monitor) string {
+	if m.Protocol == "heartbeat" {
+		return m.Name
+	}
 	if m.Port != nil {
 		return fmt.Sprintf("%s:%d", m.Target, *m.Port)
 	}
@@ -556,12 +585,20 @@ func (srv *Server) monitorAlert(m store.Monitor, check store.MonitorCheck, recov
 			in.Summary = fmt.Sprintf("%s failed %d tries in a row: %s.", target, check.Attempts, check.Error)
 		}
 	}
+	if m.Protocol == "heartbeat" {
+		in.Title = m.Name + " didn't complete"
+		in.Summary = upperFirst(check.Error) + "."
+	}
 	if recovered {
 		in.Severity = "success"
 		in.Title = m.Name + " is back up"
 		in.Summary = fmt.Sprintf("%s is answering again.", target)
 		if check.RttMs != nil {
 			in.Summary = fmt.Sprintf("%s is answering again, %.0f ms.", target, *check.RttMs)
+		}
+		if m.Protocol == "heartbeat" {
+			in.Title = m.Name + " completed again"
+			in.Summary = "The job reported that it finished."
 		}
 	}
 	in.Summary = strings.TrimSpace(in.Summary)

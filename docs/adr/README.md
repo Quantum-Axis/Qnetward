@@ -51,3 +51,4 @@ patterns don't.
 | [0035](0035-topology-from-lldp-and-cdp.md) | The topology map is built from LLDP and CDP | Accepted |
 | [0036](0036-one-alert-per-outage.md) | One failed device sends one alert | Accepted |
 | [0037](0037-quiet-alerts.md) | Alerts are confirmed, can be planned around, and can be taken | Accepted |
+| [0038](0038-deeper-monitors.md) | Monitors check the answer, time its stages, and wait for jobs | Accepted |

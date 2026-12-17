@@ -32,8 +32,9 @@ type MonitorSeries struct {
 	Points          []SeriesPoint `json:"points"`
 }
 
-// ListMonitorSeries returns every monitor in the workspace with its checks
+// ListMonitorSeries returns the workspace's monitors with their checks
 // since `since`, grouped into buckets of `bucket` (one second keeps them raw).
+// Heartbeats are left out: they have no response time.
 func (s *Store) ListMonitorSeries(ctx context.Context, workspaceID int64, since time.Time, bucket time.Duration) ([]MonitorSeries, error) {
 	if s == nil {
 		return nil, errors.New("store is not available")
@@ -50,7 +51,7 @@ func (s *Store) ListMonitorSeries(ctx context.Context, workspaceID int64, since 
 
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, name, protocol, target, port, interval_seconds, enabled, status
-		FROM monitors WHERE workspace_id = $1 ORDER BY created_at, id
+		FROM monitors WHERE workspace_id = $1 AND protocol <> 'heartbeat' ORDER BY created_at, id
 	`, workspaceID)
 	if err != nil {
 		return nil, err

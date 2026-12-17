@@ -379,6 +379,10 @@ func (srv *Server) handleMonitorRun(w http.ResponseWriter, r *http.Request) {
 		if m.ID != id {
 			continue
 		}
+		if m.Protocol == "heartbeat" {
+			writeJSON(w, http.StatusBadRequest, apiError{Error: "a heartbeat is run by its job, not by Qnetward"})
+			return
+		}
 		m.WorkspaceID = user.WorkspaceID
 		runs := 0
 		for _, loc := range m.Locations {

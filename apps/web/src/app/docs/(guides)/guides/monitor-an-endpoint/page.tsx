@@ -61,9 +61,40 @@ export default function MonitorAnEndpoint() {
           />
         </Step>
 
+        <Step title="Check the answer, not only the status">
+          <P>
+            A page can return 200 and still be broken. Send <C>http</C> settings to pick the method, headers, and body, and to say what the
+            response must contain. Header values are encrypted and never returned.
+          </P>
+          <Block>
+            <CodeTabs
+              examples={request("POST", "/api/monitors", {
+                id: 31,
+                name: "Payments API",
+                protocol: "http",
+                target: "https://api.example.com/graphql",
+                interval_seconds: 60,
+                http: {
+                  method: "POST",
+                  headers: [{ name: "Authorization", value: "Bearer <token>" }],
+                  body: '{"query":"{ health }"}',
+                  checks: [{ kind: "json", path: "data.health", op: "equals", value: "ok" }],
+                },
+              })}
+            />
+          </Block>
+          <Fields
+            rows={[
+              { name: "contains", children: <>The response has <C>value</C> somewhere in it. <C>not_contains</C> is the opposite.</> },
+              { name: "json", children: <>The value at <C>path</C> compared with <C>op</C>: <C>equals</C>, <C>not_equals</C>, <C>contains</C>, <C>greater</C>, <C>less</C>, or <C>exists</C>.</> },
+            ]}
+          />
+        </Step>
+
         <Step title="Read its status">
           <P>
-            Each monitor carries its latest result, 24-hour uptime, and the certificate&apos;s expiry for HTTPS targets.
+            Each monitor carries its latest result, 24-hour uptime, and the certificate&apos;s expiry for HTTPS targets. Every check in{" "}
+            <C>recent_checks</C> has a <C>timing</C> that splits its time into DNS, connect, TLS, server, and download.
           </P>
           <Endpoint method="GET" path="/api/monitors" />
           <Block>

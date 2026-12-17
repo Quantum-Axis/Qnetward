@@ -220,6 +220,8 @@ func (srv *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/alerts/rules", srv.handleAlertRules)
 	mux.HandleFunc("/api/monitors", srv.handleMonitors)
 	mux.HandleFunc("/api/monitors/series", srv.handleMonitorSeries)
+	mux.HandleFunc("/api/heartbeat/{token}", srv.handleHeartbeatPing)
+	mux.HandleFunc("/api/heartbeat/{token}/{signal}", srv.handleHeartbeatPing)
 	mux.HandleFunc("/api/events", srv.handleEvents)
 	mux.HandleFunc("/api/agents", srv.handleAgents)
 	mux.HandleFunc("/api/agent/enroll", srv.handleAgentEnroll)

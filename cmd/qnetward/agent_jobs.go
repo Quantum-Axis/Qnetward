@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
-	"net/http"
+	"reflect"
 	"sync"
 	"time"
 
@@ -35,11 +35,14 @@ type agentJob struct {
 	Port            *int   `json:"port,omitempty"`
 	IntervalSeconds int    `json:"interval_seconds"`
 	ExpectedStatus  *int   `json:"expected_status,omitempty"`
+	// HTTP is what to send and check beyond a plain GET.
+	HTTP *httpcheck.Options `json:"http,omitempty"`
 }
 
 func (j agentJob) same(o agentJob) bool {
 	return j.Protocol == o.Protocol && j.Target == o.Target && intEq(j.Port, o.Port) &&
-		j.IntervalSeconds == o.IntervalSeconds && intEq(j.ExpectedStatus, o.ExpectedStatus)
+		j.IntervalSeconds == o.IntervalSeconds && intEq(j.ExpectedStatus, o.ExpectedStatus) &&
+		reflect.DeepEqual(j.HTTP, o.HTTP)
 }
 
 func intEq(a, b *int) bool {
@@ -60,6 +63,8 @@ type agentResult struct {
 	Samples []agentSample `json:"samples,omitempty"`
 	// Attempts is how many tries the check took.
 	Attempts int `json:"attempts,omitempty"`
+	// Timing is where an HTTP check's time went.
+	Timing *httpcheck.Timing `json:"timing,omitempty"`
 }
 
 // agentSample is one ping or TCP connect within a check.
@@ -208,8 +213,11 @@ func runAgentJob(ctx context.Context, job agentJob) agentResult {
 	res := agentResult{MonitorID: job.MonitorID, LossPercent: 100}
 
 	if job.Protocol == "http" {
-		out, err := httpcheck.Run(ctx, job.Target, httpcheck.Config{Timeout: agentHTTPTimeout})
+		out, err := httpcheck.Run(ctx, job.Target, httpcheck.Config{Timeout: agentHTTPTimeout, ExpectedStatus: job.ExpectedStatus, Options: job.HTTP})
 		res.CheckedAt = time.Now().UTC()
+		if out.Timing != (httpcheck.Timing{}) {
+			res.Timing = &out.Timing
+		}
 		if err != nil {
 			res.Error = err.Error()
 			return res
@@ -217,15 +225,11 @@ func runAgentJob(ctx context.Context, job agentJob) agentResult {
 		code := out.StatusCode
 		ms := float64(out.Duration) / float64(time.Millisecond)
 		res.StatusCode, res.RttMs, res.TLSExpiresAt = &code, &ms, out.TLSExpiresAt
-		switch {
-		case job.ExpectedStatus != nil && code == *job.ExpectedStatus,
-			job.ExpectedStatus == nil && code >= 200 && code < 400:
-			res.OK, res.LossPercent = true, 0
-		case job.ExpectedStatus != nil:
-			res.Error = fmt.Sprintf("returned %d, expected %d", code, *job.ExpectedStatus)
-		default:
-			res.Error = fmt.Sprintf("returned %d %s", code, http.StatusText(code))
+		if out.Problem != nil {
+			res.Error = out.Problem.Error()
+			return res
 		}
+		res.OK, res.LossPercent = true, 0
 		return res
 	}
 

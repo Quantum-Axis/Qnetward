@@ -57,7 +57,7 @@ func (s *Store) AllOpenAlerts(ctx context.Context, workspaceID int64, all bool) 
 	}
 	defer func() { _ = tx.Rollback() }()
 	rows, err := tx.QueryContext(ctx, `
-		SELECT 'monitor:' || m.id, 'monitors', m.name || ' is down', m.last_error, COALESCE(m.last_status_change_at, m.created_at), '/monitors', m.notify_email
+		SELECT 'monitor:' || m.id, 'monitors', m.name || CASE WHEN m.protocol = 'heartbeat' THEN ' didn''t complete' ELSE ' is down' END, m.last_error, COALESCE(m.last_status_change_at, m.created_at), '/monitors', m.notify_email
 		FROM monitors m
 		WHERE m.workspace_id = $1 AND m.enabled AND m.status = 'down' AND ($2 OR NOT `+monitorInMaintenanceSQL("m.workspace_id", "m.id", "")+`)
 		UNION ALL

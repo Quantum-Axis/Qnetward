@@ -1,11 +1,12 @@
-// Package httpcheck fetches a URL once and reports the status, the time to a
-// complete response, and the TLS certificate's expiry.
+// Package httpcheck requests a URL once and reports the status, where the time
+// went, whether the response is right, and the TLS certificate's expiry.
 package httpcheck
 
 import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,9 +23,11 @@ const (
 	MaxURLLength   = 2048
 	maxRedirects   = 5
 	// maxBodyBytes is how much of the body is read before the connection is
-	// closed. The body itself is not inspected.
-	maxBodyBytes = 64 << 10
-	userAgent    = "Qnetward-Monitor/1.0 (+https://github.com/Quantum-Axis/Qnetward)"
+	// closed when there are response checks, which see that much.
+	maxBodyBytes = 1 << 20
+	// plainBodyBytes is how much is read when nothing looks at it.
+	plainBodyBytes = 64 << 10
+	userAgent      = "Qnetward-Monitor/1.0 (+https://github.com/Quantum-Axis/Qnetward)"
 )
 
 type Config struct {
@@ -34,6 +37,12 @@ type Config struct {
 	DialControl func(network, address string, c syscall.RawConn) error
 	// RootCAs overrides the system roots; tests use it for their own server.
 	RootCAs *x509.CertPool
+	// ExpectedStatus is the one status that counts as up; nil takes any 2xx
+	// or 3xx.
+	ExpectedStatus *int
+	// Options are the method, headers, body, and response checks; nil is a
+	// plain GET.
+	Options *Options
 }
 
 type Result struct {
@@ -42,6 +51,9 @@ type Result struct {
 	Duration     time.Duration
 	TLSExpiresAt *time.Time
 	TLSIssuer    string
+	Timing       Timing
+	// Problem says why the response isn't what it should be; nil means up.
+	Problem error
 }
 
 // NormalizeURL accepts a URL with or without a scheme and returns it with
@@ -77,7 +89,8 @@ func NormalizeURL(raw string) (string, error) {
 	return u.String(), nil
 }
 
-// Run requests rawURL with GET, following up to five redirects.
+// Run requests rawURL, following up to five redirects. An error means there
+// was no response; a response that came but is wrong is Result.Problem.
 func Run(ctx context.Context, rawURL string, cfg Config) (Result, error) {
 	target, err := NormalizeURL(rawURL)
 	if err != nil {
@@ -87,8 +100,16 @@ func Run(ctx context.Context, rawURL string, cfg Config) (Result, error) {
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
+	opts := Options{}
+	if cfg.Options != nil {
+		opts = *cfg.Options
+	}
+	if opts.Method == "" {
+		opts.Method = http.MethodGet
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	tr := &tracer{}
 
 	dialer := &net.Dialer{Timeout: timeout, Control: cfg.DialControl}
 	transport := &http.Transport{
@@ -108,26 +129,67 @@ func Run(ctx context.Context, rawURL string, cfg Config) (Result, error) {
 			if len(via) >= maxRedirects {
 				return fmt.Errorf("stopped after %d redirects", maxRedirects)
 			}
+			// The headers and body were meant for the first site only.
+			if !sameOrigin(req.URL, via[0].URL) {
+				for _, h := range opts.Headers {
+					req.Header.Del(h.Name)
+				}
+				if req.Body != nil && req.Body != http.NoBody {
+					return fmt.Errorf("redirected to %s, which wasn't sent the request body", req.URL.Host)
+				}
+			}
 			return nil
 		},
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	var body io.Reader
+	if opts.Body != "" {
+		body = strings.NewReader(opts.Body)
+	}
+	req, err := http.NewRequestWithContext(tr.trace(ctx), opts.Method, target, body)
 	if err != nil {
 		return Result{}, err
 	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "*/*")
+	if opts.Body != "" && json.Valid([]byte(opts.Body)) {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for _, h := range opts.Headers {
+		req.Header.Set(h.Name, h.Value)
+	}
 
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
-		return Result{URL: target}, cleanError(err)
+		err = tr.explain(cleanError(err), timeout)
+		return Result{URL: target, Timing: tr.finish()}, err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBodyBytes))
+	limit := int64(plainBodyBytes)
+	if len(opts.Checks) > 0 {
+		limit = maxBodyBytes + 1
+	}
+	content, readErr := io.ReadAll(io.LimitReader(resp.Body, limit))
+	if readErr != nil {
+		readErr = tr.explain(readErr, timeout)
+	}
+	cut := len(content) > maxBodyBytes
+	if cut {
+		content = content[:maxBodyBytes]
+	}
 
-	result := Result{URL: target, StatusCode: resp.StatusCode, Duration: time.Since(start)}
+	result := Result{URL: target, StatusCode: resp.StatusCode, Duration: time.Since(start), Timing: tr.finish()}
+	switch {
+	case cfg.ExpectedStatus != nil && resp.StatusCode != *cfg.ExpectedStatus:
+		result.Problem = fmt.Errorf("returned %d, expected %d", resp.StatusCode, *cfg.ExpectedStatus)
+	case cfg.ExpectedStatus == nil && (resp.StatusCode < 200 || resp.StatusCode >= 400):
+		result.Problem = fmt.Errorf("returned %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+	case len(opts.Checks) > 0 && readErr != nil:
+		result.Problem = readErr
+	default:
+		result.Problem = verify(opts.Checks, content, cut)
+	}
 	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
 		leaf := resp.TLS.PeerCertificates[0]
 		expires := leaf.NotAfter.UTC()

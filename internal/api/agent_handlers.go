@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"qnetward/internal/engine/httpcheck"
 	"qnetward/internal/engine/report"
 	"qnetward/internal/store"
 )
@@ -222,7 +223,18 @@ func (srv *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) 
 	}
 	jobs := make([]agentJob, 0, len(monitors))
 	for _, m := range monitors {
-		jobs = append(jobs, agentJob{MonitorID: m.ID, Protocol: m.Protocol, Target: m.Target, Port: m.Port, IntervalSeconds: m.IntervalSeconds, ExpectedStatus: m.ExpectedStatus})
+		job := agentJob{MonitorID: m.ID, Protocol: m.Protocol, Target: m.Target, Port: m.Port, IntervalSeconds: m.IntervalSeconds, ExpectedStatus: m.ExpectedStatus}
+		if m.HTTP != nil {
+			// An older agent would ignore these, send a plain GET, and call it up.
+			if !store.VersionAtLeast(agent.Version, store.HTTPOptionsAgentVersion) {
+				continue
+			}
+			if job.HTTP, err = srv.openHTTPOptions(m); err != nil {
+				log.Printf("monitor %d for agent %d: %v", m.ID, agent.ID, err)
+				continue
+			}
+		}
+		jobs = append(jobs, job)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"agent_id":          agent.ID,
@@ -242,6 +254,8 @@ type agentJob struct {
 	Port            *int   `json:"port,omitempty"`
 	IntervalSeconds int    `json:"interval_seconds"`
 	ExpectedStatus  *int   `json:"expected_status,omitempty"`
+	// HTTP is sent to agents from 0.7.0, header values included.
+	HTTP *httpcheck.Options `json:"http,omitempty"`
 }
 
 // agentResult is one check an agent ran.
@@ -258,6 +272,8 @@ type agentResult struct {
 	Samples []agentSample `json:"samples,omitempty"`
 	// Attempts is how many tries it took; agents before 0.6.0 don't say.
 	Attempts int `json:"attempts,omitempty"`
+	// Timing is where an HTTP check's time went, from agents since 0.7.0.
+	Timing *httpcheck.Timing `json:"timing,omitempty"`
 }
 
 // agentSample is one ping or TCP connect within a check.
@@ -390,6 +406,15 @@ func (res agentResult) check(agentID int64) store.MonitorCheck {
 		TLSExpiresAt: res.TLSExpiresAt,
 		AgentID:      &agentID,
 		Attempts:     res.Attempts,
+	}
+	if t := res.Timing; t != nil {
+		sane := true
+		for _, ms := range []float64{t.DNS, t.Connect, t.TLS, t.Wait, t.Download} {
+			sane = sane && ms >= 0 && ms <= 600000
+		}
+		if sane {
+			check.Timing = t
+		}
 	}
 	if len(check.Error) > 500 {
 		check.Error = check.Error[:500]

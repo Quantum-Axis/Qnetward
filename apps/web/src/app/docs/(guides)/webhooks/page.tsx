@@ -121,7 +121,7 @@ export default function Webhooks() {
       <H2 id="events">Events</H2>
       <Fields
         rows={[
-          { name: "monitor.down", children: <>A monitor failed three tries in a row.</> },
+          { name: "monitor.down", children: <>A monitor failed three tries in a row, or a heartbeat&apos;s job failed or didn&apos;t report.</> },
           { name: "monitor.up", children: <>It&apos;s answering again.</> },
           { name: "alert.firing", children: <>An alert rule&apos;s threshold was crossed.</> },
           { name: "alert.resolved", children: <>Back within the threshold, or an alert cleared up while it was snoozed.</> },

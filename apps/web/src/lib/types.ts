@@ -490,9 +490,24 @@ export type MonitorCheck = {
   attempts?: number;
   /** Ran during planned maintenance, so it doesn't count towards uptime. */
   maintenance?: boolean;
+  /** Where an HTTP check's time went. */
+  timing?: CheckTiming | null;
 };
 
-export type MonitorProtocol = "http" | "tcpping" | "ping";
+export type CheckTiming = { dns_ms: number; connect_ms: number; tls_ms: number; wait_ms: number; download_ms: number };
+
+export type MonitorProtocol = "http" | "tcpping" | "ping" | "heartbeat";
+
+export type HTTPCheck = {
+  kind: "contains" | "not_contains" | "json";
+  /** Points into a JSON response, like data.items[0].status. */
+  path?: string;
+  op?: "equals" | "not_equals" | "contains" | "greater" | "less" | "exists";
+  value?: string;
+};
+
+/** What an HTTP monitor sends and expects beyond a plain GET. Header values are only ever sent, never returned. */
+export type HTTPOptions = { method?: string; headers?: { name: string; value?: string }[]; body?: string; checks?: HTTPCheck[] };
 
 export type Monitor = {
   id: number;
@@ -515,6 +530,13 @@ export type Monitor = {
   created_at: string;
   uptime_24h?: number | null;
   recent_checks: MonitorCheck[];
+  http?: HTTPOptions | null;
+  /** How late a heartbeat may be, and the address its job calls. */
+  grace_seconds?: number;
+  heartbeat_url?: string;
+  last_ping_at?: string | null;
+  /** Set while a heartbeat's job says it is running. */
+  ping_started_at?: string | null;
   /** Planned maintenance covers it right now, so nobody is alerted. */
   maintenance?: boolean;
   /** The places the monitor runs from, Qnetward's servers first. */
@@ -606,6 +628,8 @@ export type MonitorPayload = {
   enabled: boolean;
   /** Where to run from: 0 for Qnetward's servers, or probe agent ids. */
   locations?: number[];
+  http?: HTTPOptions;
+  grace_seconds?: number;
 };
 
 export type RuntimeHealthDependency = {

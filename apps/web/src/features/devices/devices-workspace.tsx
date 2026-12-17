@@ -265,7 +265,7 @@ function useSaveAlerts(device: NetworkDevice) {
 }
 
 function alertLabel(a: NetworkDevice["alerts"][number]) {
-  return a.interface ? `${a.interface} is down` : "Unreachable";
+  return a.interface ? `${a.interface} is down` : a.behind ? `Unreachable, behind ${a.behind}` : "Unreachable";
 }
 
 function DeviceAlerts({ device, save, canEdit }: { device: NetworkDevice; save: ReturnType<typeof useSaveAlerts>; canEdit: boolean }) {
@@ -276,7 +276,7 @@ function DeviceAlerts({ device, save, canEdit }: { device: NetworkDevice; save: 
       <div className="flex flex-wrap items-start justify-between gap-x-8 gap-y-3">
         <Toggle
           label="Alert when unreachable"
-          description="After two missed polls in a row, and again when it answers"
+          description="After two missed polls in a row, and again when it answers. Devices behind a failed one share its alert."
           checked={device.alert_unreachable}
           disabled={!canEdit || save.isPending}
           onChange={(e) => save.mutate({ alert_unreachable: e.target.checked })}

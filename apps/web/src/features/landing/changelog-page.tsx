@@ -13,6 +13,7 @@ const entries: Entry[] = [
     items: [
       "A topology map that draws itself from LLDP and CDP, with each link's state and traffic",
       "Alerts when a device stops answering, and when an interface you choose to watch goes down",
+      "One alert when a switch takes the devices behind it down too, instead of one for each",
       "Device alerts in Slack, Discord, Telegram, webhooks, and email",
       "An offline alert for agents that only poll devices",
     ],

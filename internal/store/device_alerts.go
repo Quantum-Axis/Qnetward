@@ -21,6 +21,8 @@ const maxAlertInterfaces = 64
 type DeviceAlertFiring struct {
 	Interface   string    `json:"interface"`
 	FiringSince time.Time `json:"firing_since"`
+	// Behind names the failed device this one is reached through.
+	Behind string `json:"behind,omitempty"`
 }
 
 // DeviceAlertChange is an alert that started or stopped firing.
@@ -32,6 +34,11 @@ type DeviceAlertChange struct {
 	// the interface off on the device, not because it came back.
 	Disabled bool
 	Since    time.Time
+	// For a device that is answering again: whether people were told about it
+	// by itself, and the address that was told about it as part of another
+	// device's outage.
+	Reported  bool
+	EmailedTo string
 }
 
 func validateDeviceAlerts(d *NetworkDevice) error {
@@ -74,7 +81,9 @@ func stateOfInterface(ifs []DeviceIf, name string) interfaceState {
 	return interfaceState{down: true}
 }
 
-// deviceAlertChanges fires and clears a device's alerts for a poll. It runs
+// deviceAlertChanges fires and clears a device's alerts for a poll. An
+// unreachable device is only recorded here: whether it failed, or sits behind
+// one that did, is decided by looking at all of them (ClaimOutage). It runs
 // inside RecordDeviceSample's transaction, which holds the device's row, so
 // each transition happens once however many servers are running.
 func deviceAlertChanges(ctx context.Context, tx *sql.Tx, d NetworkDevice, failedPolls int, prev []DeviceIf, sm DeviceSample) ([]DeviceAlertChange, error) {
@@ -85,7 +94,8 @@ func deviceAlertChanges(ctx context.Context, tx *sql.Tx, d NetworkDevice, failed
 	var out []DeviceAlertChange
 	fire := func(c DeviceAlertChange) error {
 		c.Firing = true
-		if err := tx.QueryRowContext(ctx, `INSERT INTO device_alert_states (device_id, workspace_id, interface, firing_since) VALUES ($1, $2, $3, $4) RETURNING firing_since`,
+		if err := tx.QueryRowContext(ctx, `INSERT INTO device_alert_states (device_id, workspace_id, interface, firing_since, notified_at)
+			VALUES ($1, $2, $3, $4, CASE WHEN $3 = '' THEN NULL ELSE NOW() END) RETURNING firing_since`,
 			d.ID, d.WorkspaceID, c.Interface, sm.At).Scan(&c.Since); err != nil {
 			return err
 		}
@@ -93,8 +103,9 @@ func deviceAlertChanges(ctx context.Context, tx *sql.Tx, d NetworkDevice, failed
 		return nil
 	}
 	resolve := func(c DeviceAlertChange) error {
-		if err := tx.QueryRowContext(ctx, `DELETE FROM device_alert_states WHERE device_id = $1 AND interface = $2 RETURNING firing_since`,
-			d.ID, c.Interface).Scan(&c.Since); err != nil {
+		if err := tx.QueryRowContext(ctx, `DELETE FROM device_alert_states WHERE device_id = $1 AND interface = $2
+				RETURNING firing_since, notified_at IS NOT NULL AND behind_device_id IS NULL, emailed_to`,
+			d.ID, c.Interface).Scan(&c.Since, &c.Reported, &c.EmailedTo); err != nil {
 			return err
 		}
 		out = append(out, c)

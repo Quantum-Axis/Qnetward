@@ -3229,6 +3229,9 @@ components:
               firing_since:
                 type: string
                 format: date-time
+              behind:
+                type: string
+                description: The failed device this one is reached through, when that is why it is unreachable.
         credentials:
           type: object
           properties:

@@ -348,7 +348,7 @@ func (srv *Server) handleAgentDevices(w http.ResponseWriter, r *http.Request) {
 		srv.agentBackOnline(agent)
 	}
 	now := time.Now()
-	accepted := 0
+	accepted, unreachable := 0, false
 	for _, s := range req.Samples {
 		if s.At.After(now) {
 			s.At = now
@@ -365,7 +365,10 @@ func (srv *Server) handleAgentDevices(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		accepted++
-		srv.sendDeviceAlerts(change)
+		unreachable = srv.sendDeviceAlerts(change) || unreachable
+	}
+	if unreachable {
+		srv.reportOutages(ctx, agent.WorkspaceID)
 	}
 	if accepted > 0 {
 		// One event per batch: the console refreshes devices and their charts.

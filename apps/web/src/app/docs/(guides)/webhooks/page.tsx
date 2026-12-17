@@ -127,7 +127,7 @@ export default function Webhooks() {
           { name: "alert.resolved", children: <>Back within the threshold.</> },
           { name: "host.alert", children: <>A host crossed a CPU, memory, disk, or offline threshold.</> },
           { name: "host.recovered", children: <>The host is back to normal.</> },
-          { name: "device.unreachable", children: <>A network device missed two SNMP polls in a row.</> },
+          { name: "device.unreachable", children: <>A network device missed two SNMP polls in a row. Devices that went down behind it are named in the summary.</> },
           { name: "device.recovered", children: <>The device is answering again.</> },
           { name: "interface.down", children: <>An interface you watch lost its link.</> },
           { name: "interface.recovered", children: <>The interface is back up, or was turned off on purpose.</> },

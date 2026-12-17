@@ -63,7 +63,8 @@ const deviceColumns = `d.id, d.workspace_id, COALESCE(d.created_by, 0), d.agent_
 	COALESCE(a.last_seen_at > NOW() - INTERVAL '90 seconds', FALSE), d.name, d.address, d.port, d.version, d.credentials_enc,
 	d.interval_seconds, d.enabled, d.status, d.last_polled_at, d.last_error, d.sys, d.interfaces, d.created_at,
 	d.alert_unreachable, d.alert_interfaces, d.notify_email,
-	COALESCE((SELECT jsonb_agg(jsonb_build_object('interface', st.interface, 'firing_since', st.firing_since) ORDER BY st.interface)
+	COALESCE((SELECT jsonb_agg(jsonb_build_object('interface', st.interface, 'firing_since', st.firing_since,
+		'behind', COALESCE((SELECT f.name FROM network_devices f WHERE f.id = st.behind_device_id), '')) ORDER BY st.interface)
 		FROM device_alert_states st WHERE st.device_id = d.id), '[]'::jsonb), d.neighbors, d.chassis_id`
 
 const deviceFrom = ` FROM network_devices d LEFT JOIN probe_agents a ON a.id = d.agent_id`

@@ -1060,8 +1060,11 @@ export type NetworkDevice = {
   /** Names of the interfaces that alert when they go down. */
   alert_interfaces: string[];
   notify_email: string;
-  /** What is firing now; an empty interface means the device is unreachable. */
-  alerts: { interface: string; firing_since: string }[];
+  /**
+   * What is firing now; an empty interface means the device is unreachable.
+   * behind names the failed device this one is reached through.
+   */
+  alerts: { interface: string; firing_since: string; behind?: string }[];
   credentials: { community_set?: boolean; username?: string; auth_protocol?: string; priv_protocol?: string };
   /** The plan doesn't cover this one now, so it waits. */
   over_plan?: boolean;

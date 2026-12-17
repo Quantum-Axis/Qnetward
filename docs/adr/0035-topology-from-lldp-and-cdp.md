@@ -21,4 +21,4 @@ People want to see how their network is cabled without drawing it. Most managed 
 
 - Only devices with LLDP or CDP turned on show links, and only their direct neighbors. Unmanaged switches in between are invisible.
 - A device polled by two names or through two agents can appear twice if it has no chassis ID.
-- Alerts are not grouped behind an unreachable device yet, but the graph needed for it now exists.
+- The graph makes it possible to group alerts behind a failed device ([0036](0036-one-alert-per-outage.md)).

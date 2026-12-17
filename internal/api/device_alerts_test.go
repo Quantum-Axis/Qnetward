@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"qnetward/internal/store"
 )
 
 // Two failed polls make a device unreachable, and only watched interfaces
@@ -171,4 +174,138 @@ func TestAgentWork(t *testing.T) {
 			t.Errorf("agentWork(%d, %d) = %q, want %q", c.monitors, c.devices, got, c.want)
 		}
 	}
+}
+
+// When a core switch fails, the ones behind it go down too. That is one alert,
+// and they get their own only if they are still down once the core is back.
+func TestOutageIsOneAlert(t *testing.T) {
+	st := installTestStore(t)
+	_, cookie := issueTestSession(t, st)
+	ctx := context.Background()
+	old := outageRecheck
+	outageRecheck = 3 * time.Second
+	defer func() { outageRecheck = old }()
+
+	var mu sync.Mutex
+	var got []string
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m struct {
+			Title string `json:"title"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&m)
+		mu.Lock()
+		got = append(got, m.Title)
+		mu.Unlock()
+	}))
+	defer hook.Close()
+	expect := func(step string, want ...string) {
+		t.Helper()
+		testSrv.background.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s: got %q, want %q", step, got, want)
+		}
+		got = nil
+	}
+	call := func(handler http.HandlerFunc, method, path, secret, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if secret != "" {
+			req.Header.Set("Authorization", "Bearer "+secret)
+		} else {
+			req.AddCookie(cookie)
+		}
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		if rr.Code >= 300 {
+			t.Fatalf("%s %s: %d %s", method, path, rr.Code, rr.Body.String())
+		}
+		return rr
+	}
+	call(testSrv.handleChannels, http.MethodPost, "/api/workspace/channels", "", fmt.Sprintf(`{"kind":"webhook","name":"Ops","url":%q,"events":["devices"]}`, hook.URL))
+	var created agentCreateResponse
+	_ = json.Unmarshal(call(testSrv.handleAgents, http.MethodPost, "/api/agents", "", `{"name":"office"}`).Body.Bytes(), &created)
+	var enrolled struct {
+		Secret string `json:"secret"`
+	}
+	_ = json.Unmarshal(call(testSrv.handleAgentEnroll, http.MethodPost, "/api/agent/enroll", "-", fmt.Sprintf(`{"token":%q}`, created.EnrollToken)).Body.Bytes(), &enrolled)
+
+	// gate is next to the agent; core hangs off it, with a and b behind core.
+	ids := map[string]int64{}
+	for i, name := range []string{"gate", "core", "a", "b"} {
+		var d struct {
+			ID int64 `json:"id"`
+		}
+		_ = json.Unmarshal(call(testSrv.handleDevices, http.MethodPost, "/api/devices", "", fmt.Sprintf(`{"name":%q,"address":"10.0.0.%d","version":"2c","community":"public","agent_id":%d}`, name, i+1, created.Agent.ID)).Body.Bytes(), &d)
+		ids[name] = d.ID
+	}
+	near := map[string][]string{"gate": {"core"}, "core": {"gate", "a", "b"}, "a": {"core"}, "b": {"core"}}
+	// Recent, because waiting for a neighbor is measured on the clock.
+	at := time.Now().UTC().Truncate(time.Second).Add(-3 * time.Minute)
+	poll := func(name string, up bool) {
+		t.Helper()
+		body := `"reachable":false,"error":"no answer"`
+		if up {
+			var ifs, list []string
+			for i, n := range near[name] {
+				ifs = append(ifs, fmt.Sprintf(`{"index":%d,"name":%q,"admin":"up","oper":"up"}`, i+1, "to-"+n))
+				list = append(list, fmt.Sprintf(`{"local_if":%q,"protocol":"lldp","chassis_id":%q,"port_id":%q}`, "to-"+n, "mac-"+n, "to-"+name))
+			}
+			body = fmt.Sprintf(`"reachable":true,"interfaces":[%s],"neighbors":{"chassis_id":%q,"list":[%s]}`, strings.Join(ifs, ","), "mac-"+name, strings.Join(list, ","))
+		}
+		rr := call(testSrv.handleAgentDevices, http.MethodPost, "/api/agent/devices", enrolled.Secret, fmt.Sprintf(`{"samples":[{"device_id":%d,"at":%q,%s}]}`, ids[name], at.Format(time.RFC3339), body))
+		if !strings.Contains(rr.Body.String(), `"accepted": 1`) {
+			t.Fatalf("poll %s: %s", name, rr.Body.String())
+		}
+	}
+	round := func(down ...string) {
+		t.Helper()
+		at = at.Add(time.Minute)
+		// a is polled first, so its failure is seen before the core's.
+		for _, name := range []string{"gate", "a", "core", "b"} {
+			poll(name, !slices.Contains(down, name))
+		}
+	}
+	round()
+	expect("all up")
+	round("core", "a", "b")
+	expect("first miss")
+	at = at.Add(time.Minute)
+	poll("gate", true)
+	poll("a", false)
+	expect("a is down, but so may be the core in front of it")
+	poll("core", false)
+	expect("the core explains it", "core is unreachable, with 1 device behind it")
+	poll("b", false)
+	expect("b went the same way, which is not news")
+
+	var list struct {
+		Devices []struct {
+			Name   string                    `json:"name"`
+			Alerts []store.DeviceAlertFiring `json:"alerts"`
+		} `json:"devices"`
+	}
+	_ = json.Unmarshal(call(testSrv.handleDevices, http.MethodGet, "/api/devices", "", "").Body.Bytes(), &list)
+	for _, d := range list.Devices {
+		if (d.Name == "a" || d.Name == "b") && (len(d.Alerts) != 1 || d.Alerts[0].Behind != "core") {
+			t.Fatalf("%s should say it is behind the core: %+v", d.Name, d.Alerts)
+		}
+	}
+
+	at = at.Add(30 * time.Second)
+	poll("core", true)
+	expect("the core is back", "core is reachable again")
+	poll("a", true)
+	expect("a comes back with it, quietly")
+	testSrv.watchOutages(ctx)
+	expect("b gets time to answer")
+	time.Sleep(outageRecheck + time.Second)
+	testSrv.watchOutages(ctx)
+	expect("b didn't, so it has its own problem", "b is unreachable")
+	testSrv.watchOutages(ctx)
+	expect("told once")
+	at = at.Add(20 * time.Second)
+	poll("b", true)
+	expect("b is back", "b is reachable again")
 }

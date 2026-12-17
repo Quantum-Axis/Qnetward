@@ -232,6 +232,8 @@ func dashboardRoutePath(panel string) string {
 		return "/hosts"
 	case "devices":
 		return "/devices"
+	case "topology":
+		return "/topology"
 	case "passive-checks":
 		return "/passive-checks"
 	case "assets":

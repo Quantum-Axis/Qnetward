@@ -49,3 +49,4 @@ patterns don't.
 | [0033](0033-agent-live-link.md) | Agents keep a live link for commands and Live mode | Accepted |
 | [0034](0034-device-alerts.md) | Device alerts come from the poll that sees the change | Accepted |
 | [0035](0035-topology-from-lldp-and-cdp.md) | The topology map is built from LLDP and CDP | Accepted |
+| [0036](0036-one-alert-per-outage.md) | One failed device sends one alert | Accepted |

@@ -27,7 +27,8 @@ func (s *Store) PendingOutageWorkspaces(ctx context.Context, recheck time.Durati
 			AND NOT EXISTS (SELECT 1 FROM device_alert_states r WHERE r.device_id = st.behind_device_id AND r.interface = '')`, recheck.Seconds()); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT workspace_id FROM device_alert_states WHERE interface = '' AND notified_at IS NULL AND hold_until <= NOW()`)
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT workspace_id FROM device_alert_states WHERE interface = '' AND notified_at IS NULL AND hold_until <= NOW()
+		AND NOT `+everythingInMaintenanceSQL("device_alert_states.workspace_id"))
 	if err != nil {
 		return nil, err
 	}

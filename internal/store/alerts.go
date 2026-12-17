@@ -45,8 +45,10 @@ type AlertDecision struct {
 	Rule      AlertRule
 	Triggered bool
 	Recovered bool
-	Severity  string
-	Summary   string
+	// Repeat is set on a reminder about a rule that was already firing.
+	Repeat   bool
+	Severity string
+	Summary  string
 }
 
 func (s *Store) SaveAlertRule(ctx context.Context, rule AlertRule) (AlertRule, error) {
@@ -283,7 +285,9 @@ func (s *Store) EvaluateAlertRules(ctx context.Context, workspaceID int64, proto
 		}
 
 		if breach {
-			nextState = "alert"
+			// Not firing until the streak is long enough: a single breach that
+			// passes sends neither an alert nor a recovery.
+			nextState = rule.LastState
 			nextStreak = rule.CurrentBreachStreak + 1
 			requiredStreak := rule.ConsecutiveBreaches
 			if requiredStreak <= 0 {
@@ -291,7 +295,9 @@ func (s *Store) EvaluateAlertRules(ctx context.Context, workspaceID int64, proto
 			}
 			cooldownElapsed := rule.LastTriggeredAt == nil || now.Sub(rule.LastTriggeredAt.UTC()) >= time.Duration(rule.CooldownMinutes)*time.Minute
 			if nextStreak >= requiredStreak && (rule.LastState != "alert" || cooldownElapsed) {
+				nextState = "alert"
 				decision.Triggered = true
+				decision.Repeat = rule.LastState == "alert"
 				decision.Rule.CurrentBreachStreak = nextStreak
 				decision.Rule.LastState = nextState
 				nextTriggeredAt = &now
@@ -303,17 +309,14 @@ func (s *Store) EvaluateAlertRules(ctx context.Context, workspaceID int64, proto
 			nextRecoveredAt = &now
 		}
 
-		if breach {
-			nextState = "alert"
-		}
-
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE alert_rules
 			SET last_state = $2,
 				current_breach_streak = $3,
 				last_triggered_at = $4,
 				last_recovered_at = $5,
-				last_evaluated_at = $6
+				last_evaluated_at = $6,
+				firing_since = CASE WHEN $2 <> 'alert' THEN NULL WHEN last_state = 'alert' THEN firing_since ELSE $6 END
 			WHERE id = $1
 		`, rule.ID, nextState, nextStreak, nextTriggeredAt, nextRecoveredAt, now); err != nil {
 			return nil, err

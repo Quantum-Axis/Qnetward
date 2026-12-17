@@ -20,7 +20,7 @@ import (
 )
 
 // agentVersion is reported to the console with every heartbeat.
-const agentVersion = "0.5.0"
+const agentVersion = "0.6.0"
 
 // agentState is what an enrolled agent keeps between runs. The secret is as
 // good as a password for this agent, so the file is readable by its owner only.

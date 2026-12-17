@@ -6,7 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, Check, ChevronDown, ChevronsUpDown, CreditCard, LogOut, PanelLeftClose, PanelLeftOpen, Settings, Shield, User, UserPlus, X } from "@/components/icons";
 import { apiRequest } from "@/lib/api";
-import { AlertRule, SessionResponse, UserProfileResponse, WorkspaceListResponse } from "@/lib/types";
+import { OpenAlertsResponse, SessionResponse, UserProfileResponse, WorkspaceListResponse } from "@/lib/types";
 import { Avatar, WorkspaceAvatar } from "@/components/settings/settings-ui";
 import { useShellStore } from "@/store/ui-store";
 import { QnetwardMark } from "@/features/landing/qnetward-mark";
@@ -312,12 +312,12 @@ function NavLink({
             "grid min-w-[18px] place-items-center rounded-full bg-[var(--lp-accent)] px-1 text-2xs font-semibold leading-[18px] text-white",
             collapsed && "absolute right-1 top-1 min-w-[14px] text-[9px] leading-[14px]",
           )}
-          aria-label={`${badge} firing`}
+          aria-label={`${badge} waiting`}
         >
           {badge}
         </span>
       ) : null}
-      <RailTip label={badge ? `${item.label} · ${badge} firing` : item.soon ? `${item.label} · preview` : item.label} show={collapsed} />
+      <RailTip label={badge ? `${item.label} · ${badge} waiting` : item.soon ? `${item.label} · preview` : item.label} show={collapsed} />
     </Link>
   );
 }
@@ -330,15 +330,15 @@ export function Sidebar({ session }: { session: SessionResponse }) {
   // The rail only collapses on desktop; the mobile drawer is always full width.
   const collapsed = sidebarCollapsed && !sidebarOpen;
 
-  // Shares the overview's cache key, so this adds no extra request on that page.
+  // Shares the bell's cache key, so this adds no extra request.
   const liveFallback = useLiveInterval(60_000);
-  const alertRules = useQuery({
-    queryKey: ["alert-rules"],
-    queryFn: () => apiRequest<AlertRule[]>("/api/alerts/rules"),
+  const openAlerts = useQuery({
+    queryKey: ["open-alerts"],
+    queryFn: () => apiRequest<OpenAlertsResponse>("/api/alerts/open"),
     refetchInterval: liveFallback,
     enabled: session.authenticated && !session.read_only,
   });
-  const firing = (alertRules.data ?? []).filter((r) => r.enabled && r.last_state === "alert").length;
+  const waiting = (openAlerts.data?.alerts ?? []).filter((a) => !a.acked_at && !a.snoozed_until).length;
 
   const close = () => setSidebarOpen(false);
 
@@ -416,7 +416,7 @@ export function Sidebar({ session }: { session: SessionResponse }) {
                           item={item}
                           active={pathname === item.href}
                           collapsed={collapsed}
-                          badge={item.href === "/alerts" ? firing : undefined}
+                          badge={item.href === "/open-alerts" ? waiting : undefined}
                           onNavigate={close}
                         />
                       </li>

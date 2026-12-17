@@ -127,6 +127,12 @@ func deviceAlertChanges(ctx context.Context, tx *sql.Tx, d NetworkDevice, failed
 	if !d.Enabled || len(sm.Interfaces) == 0 {
 		return out, nil
 	}
+	var quiet bool
+	if len(d.AlertInterfaces) > 0 {
+		if err := tx.QueryRowContext(ctx, `SELECT `+everythingInMaintenanceSQL("$1"), d.WorkspaceID).Scan(&quiet); err != nil {
+			return nil, err
+		}
+	}
 	for _, name := range d.AlertInterfaces {
 		now := stateOfInterface(sm.Interfaces, name)
 		switch {
@@ -135,7 +141,8 @@ func deviceAlertChanges(ctx context.Context, tx *sql.Tx, d NetworkDevice, failed
 				return nil, err
 			}
 		// Two polls must agree, so a link that blips between them stays quiet.
-		case !firing[name] && now.down && len(prev) > 0 && stateOfInterface(prev, name).down:
+		// During maintenance nothing fires; if it is still down after, it does.
+		case !quiet && !firing[name] && now.down && len(prev) > 0 && stateOfInterface(prev, name).down:
 			if err := fire(DeviceAlertChange{Interface: name, Alias: now.alias}); err != nil {
 				return nil, err
 			}

@@ -8,6 +8,18 @@ type Entry = { date: string; title: string; body: string; items: string[]; link?
 const entries: Entry[] = [
   {
     date: "2026-12-17",
+    title: "Alerts you can trust",
+    body: "Fewer false alarms, quiet during planned work, and everyone can see who is on it.",
+    items: [
+      "A failed check is tried twice more within seconds before anyone is told a monitor is down",
+      "Maintenance windows, once or repeating, that hold back alerts and don't count against uptime",
+      "Planned maintenance on public status pages, from a week before it starts",
+      "One page with everything that is wrong now: take an alert, hand it back, or snooze it",
+      "When a snooze ends, you hear whether the problem is still there",
+    ],
+  },
+  {
+    date: "2026-12-17",
     title: "Know your network, and when it breaks",
     body: "Routers and switches now tell you when something is wrong, and show how they're cabled together.",
     items: [

@@ -16,7 +16,7 @@ export async function generateMetadata({ params }: { params: Promise<{ slug: str
   const { slug } = await params;
   const data = await load(slug).catch(() => null);
   if (!data) return { title: "Status page not found" };
-  const summary = data.status === "operational" ? "All systems operational" : data.status === "outage" ? "Major outage" : data.status === "degraded" ? "Some systems down" : "Status";
+  const summary = data.status === "operational" ? "All systems operational" : data.status === "outage" ? "Major outage" : data.status === "degraded" ? "Some systems down" : data.status === "maintenance" ? "Planned maintenance" : "Status";
   return { title: `${data.page.title} · ${summary}`, description: data.page.description || `Live status for ${data.page.title}.` };
 }
 

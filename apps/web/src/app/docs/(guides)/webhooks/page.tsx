@@ -121,10 +121,12 @@ export default function Webhooks() {
       <H2 id="events">Events</H2>
       <Fields
         rows={[
-          { name: "monitor.down", children: <>A monitor failed its checks.</> },
+          { name: "monitor.down", children: <>A monitor failed three tries in a row.</> },
           { name: "monitor.up", children: <>It&apos;s answering again.</> },
           { name: "alert.firing", children: <>An alert rule&apos;s threshold was crossed.</> },
-          { name: "alert.resolved", children: <>Back within the threshold.</> },
+          { name: "alert.resolved", children: <>Back within the threshold, or an alert cleared up while it was snoozed.</> },
+          { name: "alert.acknowledged", children: <>Somebody on the team took an alert.</> },
+          { name: "alert.reminder", children: <>A snooze ended and the alert is still open.</> },
           { name: "host.alert", children: <>A host crossed a CPU, memory, disk, or offline threshold.</> },
           { name: "host.recovered", children: <>The host is back to normal.</> },
           { name: "device.unreachable", children: <>A network device missed two SNMP polls in a row. Devices that went down behind it are named in the summary.</> },

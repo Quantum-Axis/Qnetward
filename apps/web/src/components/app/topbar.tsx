@@ -6,7 +6,7 @@ import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bell, BellRing, Check, ExternalLink, FileText, HelpCircle, Keyboard, Mail, Menu, Search, X } from "@/components/icons";
 import { apiRequest } from "@/lib/api";
-import { AlertRule, SessionResponse, WorkspaceInvitationsResponse } from "@/lib/types";
+import { OpenAlertsResponse, SessionResponse, WorkspaceInvitationsResponse } from "@/lib/types";
 import { useShellStore } from "@/store/ui-store";
 import { cn } from "@/lib/utils";
 import { useLiveInterval } from "@/lib/live";
@@ -41,11 +41,11 @@ function Notifications({ session }: { session: SessionResponse }) {
   const ref = useDismiss(open, () => setOpen(false));
   const enabled = session.authenticated && !session.read_only;
 
-  // Same cache keys as the sidebar and overview, so these add no duplicate requests.
+  // Same cache keys as the sidebar, so these add no duplicate requests.
   const liveFallback = useLiveInterval(60_000);
   const alerts = useQuery({
-    queryKey: ["alert-rules"],
-    queryFn: () => apiRequest<AlertRule[]>("/api/alerts/rules"),
+    queryKey: ["open-alerts"],
+    queryFn: () => apiRequest<OpenAlertsResponse>("/api/alerts/open"),
     refetchInterval: liveFallback,
     enabled,
   });
@@ -67,7 +67,8 @@ function Notifications({ session }: { session: SessionResponse }) {
     },
   });
 
-  const firing = (alerts.data ?? []).filter((r) => r.enabled && r.last_state === "alert");
+  // Ones somebody took or snoozed don't need to ring the bell.
+  const firing = (alerts.data?.alerts ?? []).filter((a) => !a.acked_at && !a.snoozed_until);
   const pending = (invitations.data?.invitations ?? []).filter((i) => i.status === "pending");
   const count = firing.length + pending.length;
 
@@ -91,20 +92,18 @@ function Notifications({ session }: { session: SessionResponse }) {
             {count ? <span className="text-xs text-[var(--lp-subtle)]">{count} need attention</span> : null}
           </div>
           <div className="max-h-[380px] overflow-y-auto">
-            {firing.map((rule) => (
+            {firing.map((alert) => (
               <Link
-                key={`a${rule.id}`}
-                href="/alerts"
+                key={alert.key}
+                href="/open-alerts"
                 onClick={() => setOpen(false)}
                 className="flex gap-3 border-b border-[var(--lp-border)] px-4 py-3 hover:bg-white/[0.03]"
               >
                 <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-[var(--lp-accent)]" />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm text-[var(--lp-text)]">{rule.name || rule.target} is alerting</span>
+                  <span className="block truncate text-sm text-[var(--lp-text)]">{alert.title}</span>
                   <span className="block truncate text-xs text-[var(--lp-subtle)]">
-                    {rule.target}
-                    {rule.port ? `:${rule.port}` : ""}
-                    {rule.last_triggered_at ? ` · since ${since(rule.last_triggered_at)}` : ""}
+                    {alert.detail ? `${alert.detail} · ` : ""}since {since(alert.since)}
                   </span>
                 </span>
               </Link>
@@ -137,16 +136,16 @@ function Notifications({ session }: { session: SessionResponse }) {
               <div className="px-4 py-10 text-center">
                 <Bell className="mx-auto h-5 w-5 text-[var(--lp-subtle)]" />
                 <p className="mt-2 text-sm text-[var(--lp-muted)]">You&apos;re all caught up</p>
-                <p className="mt-1 text-xs text-[var(--lp-subtle)]">Firing alerts and workspace invitations show up here.</p>
+                <p className="mt-1 text-xs text-[var(--lp-subtle)]">Open alerts and workspace invitations show up here.</p>
               </div>
             ) : null}
           </div>
           <Link
-            href="/alerts"
+            href="/open-alerts"
             onClick={() => setOpen(false)}
             className="block border-t border-[var(--lp-border)] px-4 py-2.5 text-center text-xs text-[var(--lp-muted)] hover:text-[var(--lp-text)]"
           >
-            Manage alert rules
+            See all open alerts
           </Link>
         </div>
       ) : null}

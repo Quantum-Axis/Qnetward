@@ -49,6 +49,10 @@ type Monitor struct {
 	TLSExpiresAt       *time.Time `json:"tls_expires_at,omitempty"`
 	// Cloud says the server is one of the places the monitor runs from.
 	Cloud bool `json:"-"`
+	// CloudDown says the server's own last check of it failed.
+	CloudDown bool `json:"-"`
+	// Maintenance is set on lists while a planned window covers it.
+	Maintenance bool `json:"maintenance,omitempty"`
 	// Locations are the places the monitor runs from, each with its latest result.
 	Locations []MonitorLocation `json:"locations"`
 	// LocationIDs sets those places on save: 0 is Qnetward's servers, anything
@@ -75,6 +79,11 @@ type MonitorCheck struct {
 	TLSExpiresAt *time.Time `json:"-"`
 	// AgentID is the probe agent that ran the check; nil means the server.
 	AgentID *int64 `json:"agent_id,omitempty"`
+	// Attempts is how many tries the check took; more than 1 means it failed
+	// at first.
+	Attempts int `json:"attempts"`
+	// Maintenance is set when it ran during planned maintenance.
+	Maintenance bool `json:"maintenance,omitempty"`
 }
 
 // MonitorLocation is one place a monitor runs from and what it last saw.
@@ -100,6 +109,10 @@ type MonitorOutcome struct {
 	Previous string
 	// Status is the monitor's status after it, across all its locations.
 	Status string
+	// TellDown and TellUp say whether to alert. They follow what people were
+	// told rather than the status, so an outage that outlasts planned
+	// maintenance is reported when the maintenance ends.
+	TellDown, TellUp bool
 	// WarnTLS is set the first time a certificate is seen within
 	// MonitorTLSWarnWithin of expiring.
 	WarnTLS bool
@@ -174,6 +187,7 @@ func (s *Store) SaveMonitor(ctx context.Context, m Monitor, limit int) (Monitor,
 				last_status_change_at = CASE WHEN protocol = $3 AND target = $4 AND port IS NOT DISTINCT FROM $5 THEN last_status_change_at END,
 				last_rtt_ms = CASE WHEN protocol = $3 AND target = $4 AND port IS NOT DISTINCT FROM $5 THEN last_rtt_ms END,
 				last_error = CASE WHEN protocol = $3 AND target = $4 AND port IS NOT DISTINCT FROM $5 THEN last_error ELSE '' END,
+				told_down = told_down AND protocol = $3 AND target = $4 AND port IS NOT DISTINCT FROM $5,
 				last_status_code = CASE WHEN protocol = $3 AND target = $4 AND port IS NOT DISTINCT FROM $5 THEN last_status_code END,
 				tls_expires_at = CASE WHEN protocol = $3 AND target = $4 AND port IS NOT DISTINCT FROM $5 THEN tls_expires_at END,
 				next_run_at = CASE
@@ -366,10 +380,29 @@ func (s *Store) ListMonitors(ctx context.Context, workspaceID int64) ([]Monitor,
 		}
 	}
 
+	quiet, err := tx.QueryContext(ctx, `SELECT m.id FROM monitors m WHERE m.workspace_id = $1 AND `+monitorInMaintenanceSQL("m.workspace_id", "m.id", ""), workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	for quiet.Next() {
+		var id int64
+		if err := quiet.Scan(&id); err != nil {
+			quiet.Close()
+			return nil, err
+		}
+		if i, ok := index[id]; ok {
+			monitors[i].Maintenance = true
+		}
+	}
+	if err := quiet.Err(); err != nil {
+		return nil, err
+	}
+	quiet.Close()
+
 	uptime, err := tx.QueryContext(ctx, `
 		SELECT monitor_id, COUNT(*) FILTER (WHERE ok)::float8 / COUNT(*) * 100
 		FROM monitor_checks
-		WHERE workspace_id = $1 AND checked_at > NOW() - INTERVAL '24 hours'
+		WHERE workspace_id = $1 AND checked_at > NOW() - INTERVAL '24 hours' AND NOT maintenance
 		GROUP BY monitor_id
 	`, workspaceID)
 	if err != nil {
@@ -392,7 +425,7 @@ func (s *Store) ListMonitors(ctx context.Context, workspaceID int64) ([]Monitor,
 	uptime.Close()
 
 	checks, err := tx.QueryContext(ctx, `
-		SELECT monitor_id, checked_at, ok, rtt_ms, loss_percent, status_code, error, agent_id
+		SELECT monitor_id, checked_at, ok, rtt_ms, loss_percent, status_code, error, agent_id, attempts, maintenance
 		FROM (
 			SELECT *, ROW_NUMBER() OVER (PARTITION BY monitor_id ORDER BY checked_at DESC) AS n
 			FROM monitor_checks
@@ -410,7 +443,7 @@ func (s *Store) ListMonitors(ctx context.Context, workspaceID int64) ([]Monitor,
 		var c MonitorCheck
 		var rtt sql.NullFloat64
 		var code, agent sql.NullInt64
-		if err := checks.Scan(&id, &c.CheckedAt, &c.OK, &rtt, &c.LossPercent, &code, &c.Error, &agent); err != nil {
+		if err := checks.Scan(&id, &c.CheckedAt, &c.OK, &rtt, &c.LossPercent, &code, &c.Error, &agent, &c.Attempts, &c.Maintenance); err != nil {
 			return nil, err
 		}
 		c.StatusCode = nullIntPtr(code)
@@ -468,7 +501,8 @@ func (s *Store) ClaimDueMonitors(ctx context.Context, limit int) ([]Monitor, err
 			LIMIT $1
 			FOR UPDATE SKIP LOCKED
 		)
-		RETURNING `+monitorColumns, limit)
+		RETURNING `+monitorColumns+`,
+			EXISTS (SELECT 1 FROM monitor_locations l WHERE l.monitor_id = m.id AND l.agent_id IS NULL AND l.status = 'down')`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -476,7 +510,7 @@ func (s *Store) ClaimDueMonitors(ctx context.Context, limit int) ([]Monitor, err
 	var due []Monitor
 	for rows.Next() {
 		var m Monitor
-		if err := scanMonitor(rows, &m); err != nil {
+		if err := scanMonitor(scanWithExtra{rows, []any{&m.CloudDown}}, &m); err != nil {
 			return nil, err
 		}
 		due = append(due, m)
@@ -501,7 +535,9 @@ func (s *Store) RecordMonitorCheck(ctx context.Context, m Monitor, check Monitor
 
 	var out MonitorOutcome
 	var warned sql.NullTime
-	err = tx.QueryRowContext(ctx, `SELECT status, tls_warned_expiry FROM monitors WHERE id = $1 FOR UPDATE`, m.ID).Scan(&out.Previous, &warned)
+	var told, quiet bool
+	err = tx.QueryRowContext(ctx, `SELECT m.status, m.tls_warned_expiry, m.told_down, `+monitorInMaintenanceSQL("m.workspace_id", "m.id", "")+`
+		FROM monitors m WHERE m.id = $1 FOR UPDATE OF m`, m.ID).Scan(&out.Previous, &warned, &told, &quiet)
 	if errors.Is(err, sql.ErrNoRows) {
 		return MonitorOutcome{}, ErrMonitorNotFound
 	}
@@ -526,9 +562,9 @@ func (s *Store) RecordMonitorCheck(ctx context.Context, m Monitor, check Monitor
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO monitor_checks (monitor_id, workspace_id, checked_at, ok, rtt_ms, loss_percent, status_code, error, agent_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-	`, m.ID, m.WorkspaceID, check.CheckedAt.UTC(), check.OK, check.RttMs, check.LossPercent, check.StatusCode, check.Error, check.AgentID); err != nil {
+		INSERT INTO monitor_checks (monitor_id, workspace_id, checked_at, ok, rtt_ms, loss_percent, status_code, error, agent_id, attempts, maintenance)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+	`, m.ID, m.WorkspaceID, check.CheckedAt.UTC(), check.OK, check.RttMs, check.LossPercent, check.StatusCode, check.Error, check.AgentID, min(max(check.Attempts, 1), 10), quiet); err != nil {
 		return MonitorOutcome{}, err
 	}
 
@@ -559,6 +595,10 @@ func (s *Store) RecordMonitorCheck(ctx context.Context, m Monitor, check Monitor
 	case down == reporting:
 		out.Status = "down"
 	}
+	out.TellDown = out.Status == "down" && !told && !quiet
+	out.TellUp = out.Status == "up" && told
+	told = (told || out.TellDown) && !out.TellUp
+
 	// The monitor's own latest numbers follow the check that speaks for its
 	// status: any passing check, or a failing one once it is down.
 	adopt := check.OK || out.Status == "down"
@@ -573,11 +613,12 @@ func (s *Store) RecordMonitorCheck(ctx context.Context, m Monitor, check Monitor
 			last_status_code = CASE WHEN $9::boolean THEN $6::integer ELSE last_status_code END,
 			tls_expires_at = COALESCE($7, tls_expires_at),
 			tls_warned_expiry = $8,
+			told_down = $10,
 			-- The server moves its own monitors ahead when it claims them;
 			-- agents run on their own clocks, so show when the next is due.
 			next_run_at = CASE WHEN cloud THEN next_run_at ELSE $3::timestamptz + make_interval(secs => interval_seconds) END
 		WHERE id = $1
-	`, m.ID, out.Status, check.CheckedAt.UTC(), check.RttMs, check.Error, check.StatusCode, check.TLSExpiresAt, warnedExpiry, adopt); err != nil {
+	`, m.ID, out.Status, check.CheckedAt.UTC(), check.RttMs, check.Error, check.StatusCode, check.TLSExpiresAt, warnedExpiry, adopt, told); err != nil {
 		return MonitorOutcome{}, err
 	}
 	return out, tx.Commit()

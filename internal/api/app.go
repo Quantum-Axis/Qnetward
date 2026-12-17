@@ -235,6 +235,8 @@ func (srv *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/devices/live", srv.handleDeviceLive)
 	mux.HandleFunc("/api/topology", srv.handleTopology)
 	mux.HandleFunc("/api/monitors/run", srv.handleMonitorRun)
+	mux.HandleFunc("/api/maintenance", srv.handleMaintenance)
+	mux.HandleFunc("/api/alerts/open", srv.handleOpenAlerts)
 	mux.HandleFunc("/api/security/passive", srv.handlePassiveScans)
 	mux.HandleFunc("/api/security/watches", srv.handleSecurityWatches)
 	mux.HandleFunc("/api/security/surface", srv.handleSurfaceScans)

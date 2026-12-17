@@ -256,6 +256,8 @@ type agentResult struct {
 	TLSExpiresAt *time.Time `json:"tls_expires_at,omitempty"`
 	// Samples are the individual pings or connects of a ping or TCP check.
 	Samples []agentSample `json:"samples,omitempty"`
+	// Attempts is how many tries it took; agents before 0.6.0 don't say.
+	Attempts int `json:"attempts,omitempty"`
 }
 
 // agentSample is one ping or TCP connect within a check.
@@ -387,6 +389,7 @@ func (res agentResult) check(agentID int64) store.MonitorCheck {
 		Error:        strings.TrimSpace(res.Error),
 		TLSExpiresAt: res.TLSExpiresAt,
 		AgentID:      &agentID,
+		Attempts:     res.Attempts,
 	}
 	if len(check.Error) > 500 {
 		check.Error = check.Error[:500]

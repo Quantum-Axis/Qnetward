@@ -107,7 +107,7 @@ func (srv *Server) handleStatusPages(w http.ResponseWriter, r *http.Request) {
 
 // overallStatus sums a page up the way a visitor reads it.
 func overallStatus(components []store.PublicComponent) string {
-	up, down, known := 0, 0, 0
+	up, down, known, maintenance := 0, 0, 0, 0
 	for _, c := range components {
 		switch c.Status {
 		case "up":
@@ -116,9 +116,13 @@ func overallStatus(components []store.PublicComponent) string {
 		case "down":
 			down++
 			known++
+		case "maintenance":
+			maintenance++
 		}
 	}
 	switch {
+	case down == 0 && maintenance > 0:
+		return "maintenance"
 	case known == 0:
 		return "unknown"
 	case down == 0:

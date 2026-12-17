@@ -52,18 +52,20 @@ const monitorSchema = z
 
 type MonitorFormInput = z.input<typeof monitorSchema>;
 type MonitorFormValues = z.output<typeof monitorSchema>;
-type MonitorState = "down" | "up" | "pending" | "paused";
+type MonitorState = "down" | "up" | "pending" | "maintenance" | "paused";
 type MonitorFilter = "all" | MonitorState;
 
 const stateMeta: Record<MonitorState, { label: string; dot: string; pill: string }> = {
   down: { label: "Down", dot: "#ff3d7f", pill: "border-[rgba(255,61,127,0.3)] bg-[rgba(255,61,127,0.1)] text-[#ff8fb3]" },
   up: { label: "Up", dot: "#4ade80", pill: "border-[rgba(74,222,128,0.25)] bg-[rgba(74,222,128,0.08)] text-[#86efac]" },
   pending: { label: "Waiting for first check", dot: "#a78bfa", pill: "border-[rgba(167,139,250,0.3)] bg-[rgba(167,139,250,0.08)] text-[#c4b5fd]" },
+  maintenance: { label: "Maintenance", dot: "#60a5fa", pill: "border-[rgba(96,165,250,0.3)] bg-[rgba(96,165,250,0.08)] text-[#93c5fd]" },
   paused: { label: "Paused", dot: "#85858e", pill: "border-[var(--lp-border)] bg-white/[0.03] text-[var(--lp-muted)]" },
 };
 
 function monitorState(m: Monitor): MonitorState {
-  return m.enabled ? m.status : "paused";
+  if (!m.enabled) return "paused";
+  return m.maintenance ? "maintenance" : m.status;
 }
 
 function monitorTarget(m: Pick<Monitor, "protocol" | "target" | "port">) {
@@ -147,6 +149,21 @@ function fieldError(error: unknown) {
 }
 
 /** The last checks as a strip of bars, oldest on the left; empty slots stay faint. */
+function checkTitle(check: MonitorCheck) {
+  const tries = check.attempts ?? 1;
+  const parts = [formatDateTime(check.checked_at)];
+  if (check.ok) {
+    const loss = check.loss_percent ? `, ${check.loss_percent.toFixed(0)}% loss` : "";
+    parts.push(`${check.status_code ? `${check.status_code}, ` : ""}${check.rtt_ms?.toFixed(check.status_code ? 0 : 1) ?? "—"} ms${loss}`);
+    if (tries > 1) parts.push(`passed on try ${tries}`);
+  } else {
+    parts.push(check.error || "No replies");
+    if (tries > 1) parts.push(`failed ${tries} tries in a row`);
+  }
+  if (check.maintenance) parts.push("during maintenance, not counted");
+  return parts.join(" · ");
+}
+
 function CheckStrip({ checks }: { checks: MonitorCheck[] }) {
   const slots = Array.from({ length: RECENT_SLOTS }, (_, i) => checks[checks.length - RECENT_SLOTS + i] ?? null);
   return (
@@ -154,14 +171,10 @@ function CheckStrip({ checks }: { checks: MonitorCheck[] }) {
       {slots.map((check, i) => (
         <span
           key={i}
-          title={
-            check
-              ? `${formatDateTime(check.checked_at)} · ${check.ok ? `${check.status_code ? `${check.status_code}, ` : ""}${check.rtt_ms?.toFixed(check.status_code ? 0 : 1) ?? "—"} ms${check.loss_percent ? `, ${check.loss_percent.toFixed(0)}% loss` : ""}` : check.error || "No replies"}`
-              : undefined
-          }
+          title={check ? checkTitle(check) : undefined}
           className={cn(
             "min-w-0 flex-1 rounded-[2px]",
-            !check ? "bg-white/[0.05]" : check.ok ? (check.loss_percent > 0 ? "bg-[#fbbf24]" : "bg-[#4ade80]/80") : "bg-[#ff3d7f]",
+            !check ? "bg-white/[0.05]" : check.ok ? (check.loss_percent > 0 ? "bg-[#fbbf24]" : "bg-[#4ade80]/80") : check.maintenance ? "bg-[#60a5fa]/70" : "bg-[#ff3d7f]",
           )}
         />
       ))}
@@ -542,6 +555,7 @@ function MonitorRow({
             {monitor.enabled && monitor.locations.length > 0 && live.length === 0 ? (
               <span className="text-[#fbbf24]">No agent is reporting, so this status is from {checked ?? "before"}</span>
             ) : null}
+            {state === "maintenance" ? <span className="text-[#93c5fd]">{monitor.status === "down" ? "Down for now; nobody is alerted" : "Alerts are quiet for now"}</span> : null}
             {state === "down" && monitor.last_error ? <span className="max-w-full truncate text-[#ff8fb3]" title={monitor.last_error}>{monitor.last_error}</span> : null}
             {monitor.over_plan ? (
               <OverPlanNote what="monitors" />
@@ -649,7 +663,7 @@ export function MonitorsWorkspace() {
 
   const monitors = useMemo(() => monitorsQuery.data ?? [], [monitorsQuery.data]);
   const counts = useMemo(() => {
-    const c: Record<MonitorState, number> = { down: 0, up: 0, pending: 0, paused: 0 };
+    const c: Record<MonitorState, number> = { down: 0, up: 0, pending: 0, maintenance: 0, paused: 0 };
     monitors.forEach((m) => {
       c[monitorState(m)] += 1;
     });
@@ -665,7 +679,7 @@ export function MonitorsWorkspace() {
   );
   // Down first, then waiting, up, and paused.
   const visible = useMemo(() => {
-    const order: Record<MonitorState, number> = { down: 0, pending: 1, up: 2, paused: 3 };
+    const order: Record<MonitorState, number> = { down: 0, pending: 1, maintenance: 2, up: 3, paused: 4 };
     return monitors
       .filter((m) => filter === "all" || monitorState(m) === filter)
       .sort((a, b) => order[monitorState(a)] - order[monitorState(b)] || a.name.localeCompare(b.name));
@@ -676,6 +690,7 @@ export function MonitorsWorkspace() {
     { id: "all", label: "All", count: monitors.length },
     { id: "down", label: "Down", count: counts.down },
     { id: "up", label: "Up", count: counts.up },
+    ...(counts.maintenance ? [{ id: "maintenance" as const, label: "Maintenance", count: counts.maintenance }] : []),
     { id: "paused", label: "Paused", count: counts.paused },
   ];
 
@@ -683,7 +698,7 @@ export function MonitorsWorkspace() {
     <div className="grid grid-cols-1 gap-5 [&>*]:min-w-0">
       <PageHeader
         title="Monitors"
-        description="Websites, APIs, and servers Qnetward checks on a schedule, around the clock. When a check fails the monitor goes down and you get an email, and HTTPS certificates are watched for expiry."
+        description="Websites, APIs, and servers Qnetward checks on a schedule, around the clock. When three tries in a row fail, the monitor goes down and you get an email. HTTPS certificates are watched for expiry too."
         status={
           monitors.length ? (
             <RunStatus tone={counts.down ? "error" : "live"} label={counts.down ? `${counts.down} down` : "All monitors up"} />

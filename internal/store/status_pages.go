@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -246,8 +247,22 @@ type PublicStatusPage struct {
 	Title       string            `json:"title"`
 	Description string            `json:"description"`
 	Components  []PublicComponent `json:"components"`
-	UpdatedAt   time.Time         `json:"updated_at"`
+	// Maintenance lists planned work running now or in the next week.
+	Maintenance []PublicMaintenance `json:"maintenance"`
+	UpdatedAt   time.Time           `json:"updated_at"`
 }
+
+// PublicMaintenance is a maintenance window as visitors see it.
+type PublicMaintenance struct {
+	Title      string    `json:"title"`
+	StartsAt   time.Time `json:"starts_at"`
+	EndsAt     time.Time `json:"ends_at"`
+	Active     bool      `json:"active"`
+	Components []string  `json:"components"`
+}
+
+// publicMaintenanceAhead is how early visitors hear about planned work.
+const publicMaintenanceAhead = 7 * 24 * time.Hour
 
 // GetPublicStatusPage reads a published page for anyone, by slug. It runs
 // across workspaces as the login role, so it returns only the fields meant
@@ -260,9 +275,9 @@ func (s *Store) GetPublicStatusPage(ctx context.Context, slug string) (PublicSta
 	if !statusSlug.MatchString(slug) {
 		return PublicStatusPage{}, ErrStatusPageNotFound
 	}
-	var pageID int64
-	page := PublicStatusPage{Slug: slug, Components: []PublicComponent{}, UpdatedAt: time.Now().UTC()}
-	err := s.db.QueryRowContext(ctx, `SELECT id, title, description FROM status_pages WHERE slug = $1 AND published AND `+withinPlanSQL("id", "status_pages", "t.published", statusPageCap), slug).Scan(&pageID, &page.Title, &page.Description)
+	var pageID, workspaceID int64
+	page := PublicStatusPage{Slug: slug, Components: []PublicComponent{}, Maintenance: []PublicMaintenance{}, UpdatedAt: time.Now().UTC()}
+	err := s.db.QueryRowContext(ctx, `SELECT id, workspace_id, title, description FROM status_pages WHERE slug = $1 AND published AND `+withinPlanSQL("id", "status_pages", "t.published", statusPageCap), slug).Scan(&pageID, &workspaceID, &page.Title, &page.Description)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PublicStatusPage{}, ErrStatusPageNotFound
 	}
@@ -272,7 +287,9 @@ func (s *Store) GetPublicStatusPage(ctx context.Context, slug string) (PublicSta
 
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT m.id, COALESCE(NULLIF(l.label, ''), m.name),
-			CASE WHEN m.enabled AND `+withinPlanSQL("m.id", "monitors", "t.enabled", monitorCap)+` THEN m.status ELSE 'paused' END, m.last_checked_at
+			CASE WHEN NOT (m.enabled AND `+withinPlanSQL("m.id", "monitors", "t.enabled", monitorCap)+`) THEN 'paused'
+				WHEN `+monitorInMaintenanceSQL("m.workspace_id", "m.id", "AND mw.public")+` THEN 'maintenance'
+				ELSE m.status END, m.last_checked_at
 		FROM status_page_monitors l JOIN monitors m ON m.id = l.monitor_id
 		WHERE l.page_id = $1
 		ORDER BY l.position, m.id
@@ -304,10 +321,30 @@ func (s *Store) GetPublicStatusPage(ctx context.Context, slug string) (PublicSta
 		return page, err
 	}
 
+	windows, err := queryMaintenance(ctx, s.db, `mw.workspace_id = $1 AND mw.public AND (mw.repeats <> 'none' OR mw.ends_at > NOW())`, workspaceID)
+	if err != nil {
+		return PublicStatusPage{}, err
+	}
+	for _, w := range windows {
+		if w.NextStart == nil || time.Until(*w.NextStart) > publicMaintenanceAhead {
+			continue
+		}
+		pm := PublicMaintenance{Title: w.Title, StartsAt: *w.NextStart, EndsAt: *w.NextEnd, Active: w.Active, Components: []string{}}
+		for _, id := range ids {
+			if w.Everything || slices.Contains(w.MonitorIDs, id) {
+				pm.Components = append(pm.Components, page.Components[index[id]].Name)
+			}
+		}
+		if len(pm.Components) > 0 {
+			page.Maintenance = append(page.Maintenance, pm)
+		}
+	}
+	slices.SortFunc(page.Maintenance, func(a, b PublicMaintenance) int { return a.StartsAt.Compare(b.StartsAt) })
+
 	days, err := s.db.QueryContext(ctx, `
 		SELECT monitor_id, to_char(date_trunc('day', checked_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD'), COUNT(*), COUNT(*) FILTER (WHERE NOT ok)
 		FROM monitor_checks
-		WHERE monitor_id = ANY($1) AND checked_at > NOW() - make_interval(days => $2)
+		WHERE monitor_id = ANY($1) AND checked_at > NOW() - make_interval(days => $2) AND NOT maintenance
 		GROUP BY 1, 2
 		ORDER BY 1, 2
 	`, ids, StatusPageDays)

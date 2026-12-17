@@ -2,13 +2,14 @@
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, CircleDashed, XCircle } from "@/components/icons";
-import type { PublicStatusComponent, PublicStatusResponse } from "@/lib/types";
+import { AlertTriangle, CheckCircle2, CircleDashed, Wrench, XCircle } from "@/components/icons";
+import type { PublicMaintenance, PublicStatusComponent, PublicStatusResponse } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { QnetwardMark } from "@/features/landing/qnetward-mark";
 
 const banner = {
   operational: { text: "All systems operational", icon: CheckCircle2, tone: "border-[rgba(74,222,128,0.3)] bg-[rgba(74,222,128,0.08)] text-[#86efac]" },
+  maintenance: { text: "Planned maintenance in progress", icon: Wrench, tone: "border-[rgba(96,165,250,0.3)] bg-[rgba(96,165,250,0.08)] text-[#93c5fd]" },
   degraded: { text: "Some systems are having problems", icon: AlertTriangle, tone: "border-[rgba(251,191,36,0.3)] bg-[rgba(251,191,36,0.08)] text-[#fcd34d]" },
   outage: { text: "Major outage", icon: XCircle, tone: "border-[rgba(255,92,92,0.35)] bg-[rgba(255,92,92,0.1)] text-[#ff9b9b]" },
   unknown: { text: "Waiting for the first checks", icon: CircleDashed, tone: "border-[var(--lp-border-strong)] bg-white/[0.03] text-[var(--lp-muted)]" },
@@ -17,6 +18,7 @@ const banner = {
 const componentStatus: Record<PublicStatusComponent["status"], { text: string; color: string }> = {
   up: { text: "Operational", color: "#86efac" },
   down: { text: "Down", color: "#ff9b9b" },
+  maintenance: { text: "Maintenance", color: "#93c5fd" },
   pending: { text: "No data yet", color: "var(--lp-subtle)" },
   paused: { text: "Paused", color: "var(--lp-subtle)" },
 };
@@ -85,12 +87,46 @@ function Component({ component, days }: { component: PublicStatusComponent; days
   );
 }
 
+/** "Dec 20, 22:00 to 23:30 UTC", naming the second day only when it differs. */
+function windowLabel(w: PublicMaintenance) {
+  const start = new Date(w.starts_at);
+  const end = new Date(w.ends_at);
+  const day = (d: Date) => d.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  const time = (d: Date) => d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
+  return `${day(start)}, ${time(start)} to ${day(start) === day(end) ? "" : `${day(end)}, `}${time(end)} UTC`;
+}
+
+function MaintenanceNotices({ windows }: { windows: PublicMaintenance[] }) {
+  return (
+    <section aria-label="Planned maintenance" className="mt-6 rounded-xl border border-[rgba(96,165,250,0.25)] bg-[#1b1b1f]">
+      <ul className="divide-y divide-[var(--lp-border)]">
+        {windows.map((w, i) => (
+          <li key={`${i}-${w.starts_at}`} className="px-5 py-4">
+            <div className="flex items-start justify-between gap-4">
+              <p className="min-w-0 text-md font-medium">{w.title}</p>
+              <p className={cn("shrink-0 text-sm font-medium", w.active ? "text-[#93c5fd]" : "text-[var(--lp-subtle)]")}>{w.active ? "In progress" : "Planned"}</p>
+            </div>
+            <p className="mt-1 text-sm text-[var(--lp-muted)]">{windowLabel(w)}</p>
+            {w.components?.length ? <p className="mt-1 text-xs text-[var(--lp-subtle)]">Affects {w.components.join(", ")}</p> : null}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 /** A status page as the public sees it: one verdict up top, then each service's recent days. */
 export function PublicStatusPage({ data: initial }: { data: PublicStatusResponse }) {
   const [data, setData] = useState(initial);
   const [live, setLive] = useState(false);
   // Read by the fallback poll without restarting the stream when it changes.
   const liveRef = useRef(false);
+  // Maintenance starts and ends by the clock, with no event to say so.
+  const planned = data.page.maintenance ?? [];
+  const plannedRef = useRef(planned.length > 0);
+  useEffect(() => {
+    plannedRef.current = planned.length > 0;
+  }, [planned.length]);
   const slug = initial.page.slug;
 
   // Live: the page listens for its own changes and reloads its data when one
@@ -107,7 +143,7 @@ export function PublicStatusPage({ data: initial }: { data: PublicStatusResponse
         })
         .catch(() => {});
     const poll = window.setInterval(() => {
-      if (!liveRef.current) void refresh();
+      if (!liveRef.current || plannedRef.current) void refresh();
     }, 60_000);
     let source: EventSource | null = null;
     if (typeof EventSource !== "undefined") {
@@ -157,6 +193,8 @@ export function PublicStatusPage({ data: initial }: { data: PublicStatusResponse
           {updated.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" })} UTC
         </p>
       </div>
+
+      {planned.length ? <MaintenanceNotices windows={planned} /> : null}
 
       {page.components.length ? (
         <section aria-label="Services" className="mt-6 rounded-xl border border-[var(--lp-border)] bg-[#1b1b1f]">

@@ -201,6 +201,8 @@ func testTableName(name string) string {
 // its fields restores the old value in t.Cleanup.
 var testSrv = newTestServer()
 
+func init() { monitorRecheck = []time.Duration{time.Millisecond, time.Millisecond} }
+
 func newTestServer() *Server {
 	// Handler tests probe listeners on 127.0.0.1; the hosted default blocks that.
 	return New(Deps{}, Options{TargetPolicy: netguard.Policy{AllowPrivate: true}})

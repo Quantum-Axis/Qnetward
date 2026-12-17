@@ -312,6 +312,7 @@
   .lp-console input[type="number"],
   .lp-console input[type="search"],
   .lp-console input[type="tel"],
+  .lp-console input[type="datetime-local"],
   .lp-console input:not([type]):not(.auth-input),
   .lp-console select,
   .lp-console textarea {

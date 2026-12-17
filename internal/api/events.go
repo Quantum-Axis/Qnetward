@@ -63,7 +63,9 @@ const (
 // trail, so this one table makes all of them live.
 var auditEvents = []struct{ prefix, event string }{
 	{"monitor", EventMonitorChanged},
+	{"maintenance", EventMonitorChanged},
 	{"alert_rule", EventAlert},
+	{"alert.", EventAlert},
 	{"agent.", EventAgent},
 	{"device", EventDevice},
 	{"host_alert", EventHost},

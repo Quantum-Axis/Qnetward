@@ -97,8 +97,12 @@ tags:
   description: One-off ping, TCP ping, port scans, DNS lookups, and traceroute.
 - name: Monitors
   description: Uptime checks that run on a schedule from the cloud or your agents.
+- name: Open alerts
+  description: Everything that is wrong now, who is on it, and what is snoozed.
 - name: Alert rules
   description: Latency and packet loss rules on diagnostics targets.
+- name: Maintenance
+  description: Planned work, during which failures don't alert anyone or count towards uptime.
 - name: History
   description: Stored samples and exports.
 - name: Status pages
@@ -1716,7 +1720,7 @@ paths:
           type: string
       responses:
         '200':
-          description: The page, its overall status (operational, degraded, outage, or unknown), and daily checks per service for the last 30
+          description: The page, its overall status (operational, maintenance, degraded, outage, or unknown), and daily checks per service for the last 30
             days.
           content:
             application/json:
@@ -1725,7 +1729,7 @@ paths:
                 properties:
                   page:
                     type: object
-                    description: Title, description, and each component with its daily uptime.
+                    description: Title, description, each component with its daily uptime, and maintenance that is running or starts within a week.
                   status:
                     type: string
                     description: Overall status of the page's components.
@@ -1739,6 +1743,176 @@ paths:
         '429':
           $ref: '#/components/responses/TooManyRequests'
       operationId: getPublicStatusSlug
+  /api/alerts/open:
+    get:
+      tags:
+      - Open alerts
+      summary: List what is wrong now
+      description: Needs the `read` scope. Monitors, alert rules, hosts, network devices, and agents in one list, with who is on each.
+      responses:
+        '200':
+          description: Every open alert. Ones that cleared up while snoozed stay until the snooze ends.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  alerts:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/OpenAlert'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      operationId: getAlertsOpen
+    post:
+      tags:
+      - Open alerts
+      summary: Take, hand back, snooze, or wake an alert
+      description: Needs the `write` scope. Taking an alert tells the channels who is on it and stops its reminders. A snooze holds back messages
+        about it, and when it ends you are told whether the alert is still open.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+              - key
+              - action
+              properties:
+                key:
+                  type: string
+                  description: The alert's `key` from the list.
+                action:
+                  type: string
+                  enum:
+                  - ack
+                  - unack
+                  - snooze
+                  - wake
+                minutes:
+                  type: integer
+                  minimum: 5
+                  maximum: 10080
+                  description: How long to snooze. Only for `snooze`.
+            example:
+              key: monitor:31
+              action: snooze
+              minutes: 60
+      responses:
+        '200':
+          description: The list after the change.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  alerts:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/OpenAlert'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      operationId: postAlertsOpen
+  /api/maintenance:
+    get:
+      tags:
+      - Maintenance
+      summary: List maintenance windows
+      description: Needs the `read` scope.
+      responses:
+        '200':
+          description: Running, upcoming, and finished windows.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  windows:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MaintenanceWindow'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      operationId: getMaintenance
+    post:
+      tags:
+      - Maintenance
+      summary: Plan or change maintenance
+      description: Needs the `write` scope. Send `id` to update. To end a running window early, save it with `ends_at` set to now.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MaintenanceInput'
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MaintenanceWindow'
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MaintenanceWindow'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      operationId: postMaintenance
+    delete:
+      tags:
+      - Maintenance
+      summary: Delete a maintenance window
+      description: Needs the `write` scope. If it is running, alerts start again right away.
+      parameters:
+      - name: id
+        in: query
+        required: true
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Deleted'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      operationId: deleteMaintenance
   /api/alerts/rules:
     get:
       tags:
@@ -2377,6 +2551,10 @@ components:
             format: date-time
           uptime_24h:
             type: number
+            description: Percentage of checks that passed. Checks during maintenance don't count.
+          maintenance:
+            type: boolean
+            description: Planned maintenance covers it right now, so nobody is alerted.
           locations:
             type: array
             description: The places the monitor runs from, each with its latest result.
@@ -2422,6 +2600,12 @@ components:
                   type: integer
                 error:
                   type: string
+                attempts:
+                  type: integer
+                  description: How many tries it took. A failed check is tried twice more, 5 and 10 seconds later, before it counts.
+                maintenance:
+                  type: boolean
+                  description: Ran during planned maintenance.
                 agent_id:
                   type: integer
                   description: The probe agent that ran the check. Absent when the server did.
@@ -2487,6 +2671,118 @@ components:
             type: string
             format: date-time
           last_evaluated_at:
+            type: string
+            format: date-time
+          created_at:
+            type: string
+            format: date-time
+    OpenAlert:
+      type: object
+      properties:
+        key:
+          type: string
+          description: Names the alert when you act on it.
+        group:
+          type: string
+          description: The kind of alert, the same names alert channels use.
+          enum:
+          - monitors
+          - alert_rules
+          - hosts
+          - devices
+          - agents
+        title:
+          type: string
+        detail:
+          type: string
+        since:
+          type: string
+          format: date-time
+        href:
+          type: string
+          description: Where it lives in the console.
+        acked_by:
+          type: string
+          description: Who is on it.
+        acked_at:
+          type: string
+          format: date-time
+        snoozed_by:
+          type: string
+        snoozed_until:
+          type: string
+          format: date-time
+        resolved:
+          type: boolean
+          description: It cleared up while snoozed.
+      example:
+        key: monitor:31
+        group: monitors
+        title: Website is down
+        detail: 'HTTP 503'
+        since: '2026-12-17T10:07:00Z'
+        href: /monitors
+        acked_by: Sam Rivera
+        acked_at: '2026-12-17T10:09:00Z'
+    MaintenanceInput:
+      type: object
+      required:
+      - title
+      - starts_at
+      - ends_at
+      properties:
+        id:
+          type: integer
+          description: Send it to update a window.
+        title:
+          type: string
+        starts_at:
+          type: string
+          format: date-time
+        ends_at:
+          type: string
+          format: date-time
+        repeats:
+          type: string
+          enum:
+          - none
+          - daily
+          - weekly
+          description: Every 24 hours or every 7 days from `starts_at`, in UTC.
+        everything:
+          type: boolean
+          description: Cover the whole workspace, with alert rules, hosts, network devices, and agents.
+        monitor_ids:
+          type: array
+          items:
+            type: integer
+          description: The monitors it covers, when it doesn't cover everything.
+        public:
+          type: boolean
+          default: true
+          description: Show it on public status pages from a week before.
+      example:
+        title: Database upgrade
+        starts_at: '2026-12-20T22:00:00Z'
+        ends_at: '2026-12-20T23:30:00Z'
+        repeats: none
+        monitor_ids:
+        - 31
+        - 32
+        public: true
+    MaintenanceWindow:
+      allOf:
+      - $ref: '#/components/schemas/MaintenanceInput'
+      - type: object
+        properties:
+          active:
+            type: boolean
+            description: Running right now.
+          next_start:
+            type: string
+            format: date-time
+            description: The running or next occurrence. Absent once it is all over.
+          next_end:
             type: string
             format: date-time
           created_at:
@@ -3405,7 +3701,9 @@ x-tagGroups:
   tags:
   - Live events
   - Monitors
+  - Open alerts
   - Alert rules
+  - Maintenance
   - Status pages
   - History
   - Diagnostics

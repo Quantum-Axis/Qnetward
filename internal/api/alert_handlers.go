@@ -234,6 +234,8 @@ func dashboardRoutePath(panel string) string {
 		return "/devices"
 	case "topology":
 		return "/topology"
+	case "open-alerts":
+		return "/open-alerts"
 	case "passive-checks":
 		return "/passive-checks"
 	case "assets":
@@ -274,6 +276,10 @@ func (srv *Server) enqueueAlertEvaluation(user actor, protocol, target string, p
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
+		// Rules pick up where they were once planned maintenance is over.
+		if quiet, err := srv.store.InMaintenance(ctx, user.WorkspaceID); err == nil && quiet {
+			return
+		}
 		decisions, err := srv.store.EvaluateAlertRules(ctx, user.WorkspaceID, protocol, target, port, sample)
 		if err != nil {
 			log.Printf("alert evaluation failed for %s/%s: %v", protocol, target, err)
@@ -283,6 +289,13 @@ func (srv *Server) enqueueAlertEvaluation(user actor, protocol, target string, p
 			srv.events.publish(user.WorkspaceID, liveEvent{Type: "alert.changed"})
 		}
 		for _, decision := range decisions {
+			if srv.snoozed(user.WorkspaceID, fmt.Sprintf("rule:%d", decision.Rule.ID)) {
+				continue
+			}
+			// No reminders once someone is on it.
+			if acked, err := srv.store.RuleAcked(ctx, user.WorkspaceID, decision.Rule.ID); decision.Repeat && err == nil && acked {
+				continue
+			}
 			alertTitle := decision.Rule.Name
 			if strings.TrimSpace(alertTitle) == "" {
 				alertTitle = "Monitoring Alert"

@@ -107,6 +107,7 @@ import {
   WebhooksLogo as PhWebhooksLogo,
   WifiHigh as PhWifiHigh,
   WifiSlash as PhWifiSlash,
+  Wrench as PhWrench,
   X as PhX,
   XCircle as PhXCircle,
 } from "@phosphor-icons/react/dist/ssr";
@@ -223,6 +224,7 @@ export const Webhook = bold(PhWebhooksLogo);
 export const Wifi = bold(PhWifiHigh);
 export const WifiOff = bold(PhWifiSlash);
 export const Workflow = bold(PhFlowArrow);
+export const Wrench = bold(PhWrench);
 export const X = bold(PhX);
 export const XCircle = bold(PhXCircle);
 export const Zap = bold(PhLightning);

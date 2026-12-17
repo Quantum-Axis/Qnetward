@@ -58,6 +58,8 @@ type agentResult struct {
 	TLSExpiresAt *time.Time `json:"tls_expires_at,omitempty"`
 	// Samples are the individual pings or connects, for History and alert rules.
 	Samples []agentSample `json:"samples,omitempty"`
+	// Attempts is how many tries the check took.
+	Attempts int `json:"attempts,omitempty"`
 }
 
 // agentSample is one ping or TCP connect within a check.
@@ -72,6 +74,7 @@ type scheduledJob struct {
 	job     agentJob
 	next    time.Time
 	running bool
+	down    bool // the last check failed, so the next failure is no surprise
 }
 
 // jobRunner keeps the agent's monitors on their intervals and collects
@@ -82,10 +85,12 @@ type jobRunner struct {
 	results []agentResult
 	slots   chan struct{}
 	check   func(context.Context, agentJob) agentResult
+	// recheck are the waits before a failure is tried again.
+	recheck []time.Duration
 }
 
 func newJobRunner() *jobRunner {
-	return &jobRunner{jobs: map[int64]*scheduledJob{}, slots: make(chan struct{}, agentConcurrency), check: runAgentJob}
+	return &jobRunner{jobs: map[int64]*scheduledJob{}, slots: make(chan struct{}, agentConcurrency), check: runAgentJob, recheck: probe.RecheckDelays}
 }
 
 // sync replaces the job list with the console's. New or changed jobs run at once.
@@ -142,13 +147,28 @@ func (r *jobRunner) startDue(ctx context.Context, wg *sync.WaitGroup) {
 		sj.running = true
 		sj.next = now.Add(time.Duration(max(sj.job.IntervalSeconds, 30)) * time.Second)
 		wg.Add(1)
-		go func(sj *scheduledJob, job agentJob) {
+		go func(sj *scheduledJob, job agentJob, wasDown bool) {
 			defer wg.Done()
-			defer func() { <-r.slots }()
-			res := r.check(ctx, job)
+			var res agentResult
+			delays := r.recheck
+			if wasDown {
+				delays = nil
+			}
+			tries := probe.Confirm(delays, func() bool {
+				res = r.check(ctx, job)
+				return res.OK
+			}, func(d time.Duration) bool {
+				// Others can use the slot meanwhile.
+				<-r.slots
+				ok := probe.Sleep(ctx, d)
+				r.slots <- struct{}{}
+				return ok
+			})
+			res.Attempts = tries
+			<-r.slots
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			sj.running = false
+			sj.running, sj.down = false, !res.OK
 			if ctx.Err() != nil {
 				return
 			}
@@ -156,7 +176,7 @@ func (r *jobRunner) startDue(ctx context.Context, wg *sync.WaitGroup) {
 			if over := len(r.results) - agentResultsBuffer; over > 0 {
 				r.results = r.results[over:]
 			}
-		}(sj, sj.job)
+		}(sj, sj.job, sj.down)
 	}
 }
 

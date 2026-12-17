@@ -260,6 +260,8 @@ func (srv *Server) RunMonitors(ctx context.Context) {
 	slots := make(chan struct{}, monitorConcurrency)
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	// Monitors still confirming a failure when their next check comes due.
+	var confirming sync.Map
 
 	for {
 		select {
@@ -269,6 +271,7 @@ func (srv *Server) RunMonitors(ctx context.Context) {
 			srv.watchAgents(ctx)
 			srv.watchHosts(ctx)
 			srv.watchOutages(ctx)
+			srv.watchSnoozes(ctx)
 		case <-prune.C:
 			pruneCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			if err := srv.store.PruneMonitorChecks(pruneCtx, time.Now().Add(-monitorCheckRetention)); err != nil {
@@ -290,6 +293,9 @@ func (srv *Server) RunMonitors(ctx context.Context) {
 			if err := srv.store.PruneEvents(pruneCtx, time.Now().Add(-store.EventRetention)); err != nil {
 				log.Printf("live event pruning failed: %v", err)
 			}
+			if err := srv.store.PruneMaintenance(pruneCtx); err != nil {
+				log.Printf("maintenance window pruning failed: %v", err)
+			}
 			// Paid periods that ran out return their workspaces to Free.
 			if n, err := srv.store.ExpirePlans(pruneCtx); err != nil {
 				log.Printf("expiring plans failed: %v", err)
@@ -310,31 +316,59 @@ func (srv *Server) RunMonitors(ctx context.Context) {
 				continue
 			}
 			for _, m := range due {
+				if _, busy := confirming.LoadOrStore(m.ID, true); busy {
+					continue
+				}
 				slots <- struct{}{}
 				wg.Add(1)
 				go func(m store.Monitor) {
 					defer wg.Done()
+					defer confirming.Delete(m.ID)
 					defer func() { <-slots }()
-					srv.checkMonitor(ctx, m)
+					srv.checkMonitorPausing(ctx, m, func(d time.Duration) bool {
+						// Other checks can use the slot meanwhile.
+						<-slots
+						ok := probe.Sleep(ctx, d)
+						slots <- struct{}{}
+						return ok
+					})
 				}(m)
 			}
 		}
 	}
 }
 
+// monitorRecheck are the waits before a failed check is tried again. Tests
+// shorten them.
+var monitorRecheck = probe.RecheckDelays
+
 // checkMonitor runs one check from the server and records it.
 func (srv *Server) checkMonitor(ctx context.Context, m store.Monitor) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	srv.checkMonitorPausing(ctx, m, func(d time.Duration) bool { return probe.Sleep(ctx, d) })
+}
 
+// checkMonitorPausing is checkMonitor with a say in how it waits between
+// tries. A failure is tried again before it counts, unless the last check from
+// here failed too.
+func (srv *Server) checkMonitorPausing(ctx context.Context, m store.Monitor, wait func(time.Duration) bool) {
 	var check store.MonitorCheck
 	var summary *report.Summary
-	if m.Protocol == "http" {
-		check = srv.runHTTPCheck(ctx, m)
-	} else {
-		check, summary = srv.runProbeCheck(ctx, m)
+	delays := monitorRecheck
+	if m.CloudDown {
+		delays = nil
 	}
-	if ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled) {
+	tries := probe.Confirm(delays, func() bool {
+		tryCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if m.Protocol == "http" {
+			check = srv.runHTTPCheck(tryCtx, m)
+		} else {
+			check, summary = srv.runProbeCheck(tryCtx, m)
+		}
+		return check.OK
+	}, wait)
+	check.Attempts = tries
+	if errors.Is(ctx.Err(), context.Canceled) {
 		return // shutting down
 	}
 	if err := srv.recordMonitorCheck(m, check, summary); err != nil && !errors.Is(err, store.ErrMonitorNotFound) {
@@ -361,9 +395,11 @@ func (srv *Server) recordMonitorCheck(m store.Monitor, check store.MonitorCheck,
 	}
 
 	// The status counts every place the monitor runs from, so one failing
-	// place among several doesn't alert.
-	wentDown := outcome.Status == "down" && outcome.Previous != "down"
-	recovered := outcome.Status == "up" && outcome.Previous == "down"
+	// place among several doesn't alert. Planned maintenance doesn't either.
+	wentDown, recovered := outcome.TellDown, outcome.TellUp
+	if (wentDown || recovered) && srv.snoozed(m.WorkspaceID, fmt.Sprintf("monitor:%d", m.ID)) {
+		wentDown, recovered = false, false
+	}
 	if wentDown || recovered {
 		srv.notifyChannels(m.WorkspaceID, store.ChannelEventMonitors, toNotice(srv.monitorAlert(m, check, recovered), monitorEvent(recovered)))
 	}
@@ -511,8 +547,14 @@ func (srv *Server) monitorAlert(m store.Monitor, check store.MonitorCheck, recov
 		TriggeredAt:  check.CheckedAt.UTC(),
 		DashboardURL: srv.buildConfiguredDashboardURL("monitors"),
 	}
+	if check.Attempts > 1 {
+		in.Summary = fmt.Sprintf("No replies from %s in %d tries. %s", target, check.Attempts, check.Error)
+	}
 	if m.Protocol == "http" {
 		in.Summary = fmt.Sprintf("The last check of %s failed: %s.", target, check.Error)
+		if check.Attempts > 1 {
+			in.Summary = fmt.Sprintf("%s failed %d tries in a row: %s.", target, check.Attempts, check.Error)
+		}
 	}
 	if recovered {
 		in.Severity = "success"

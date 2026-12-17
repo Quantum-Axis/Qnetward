@@ -136,6 +136,9 @@ func (srv *Server) watchHosts(ctx context.Context) {
 			event = "host.recovered"
 		}
 		srv.events.publish(c.Rule.WorkspaceID, liveEvent{Type: "host.changed"})
+		if srv.snoozed(c.Rule.WorkspaceID, fmt.Sprintf("host:%d:%d", c.Rule.ID, c.AgentID)) {
+			continue
+		}
 		srv.notifyChannels(c.Rule.WorkspaceID, store.ChannelEventHosts, toNotice(in, event))
 		srv.emailAlert(in)
 	}

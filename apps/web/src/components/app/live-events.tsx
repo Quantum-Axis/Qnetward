@@ -9,13 +9,16 @@ import { liveBus } from "@/lib/live-bus";
 const MONITORS = [["monitors"], ["monitor-series"], ["recent-history-targets"], ["overview-history"]];
 const SECURITY = [["security-scans"], ["security-scan"], ["surface-scans"], ["surface-scan"], ["security-watches"], ["vulnerabilities"], ["compliance"], ["deep-scans"], ["deep-scan"], ["asset-domains"]];
 const AUDIT = [["workspace-audit"]];
+const OPEN_ALERTS = ["open-alerts"];
 
 // What each event makes stale. Keys are prefixes, so ["overview-history"]
 // covers every target's history query.
 const STALE: Record<string, string[][]> = {
   "monitor.check": MONITORS,
-  "monitor.changed": [...MONITORS, ["status-pages"], ...AUDIT],
-  "alert.changed": [["alert-rules"], ...AUDIT],
+  "monitor.changed": [...MONITORS, ["maintenance"], OPEN_ALERTS, ["status-pages"], ...AUDIT],
+  "alert.changed": [["alert-rules"], OPEN_ALERTS, ...AUDIT],
+  // Any alert or recovery that was sent out, whatever it was about.
+  "alert.notice": [OPEN_ALERTS],
   "agent.changed": [["agents"], ["hosts"], ["devices"], ["topology"], ...AUDIT],
   "host.changed": [["hosts"], ["host-series"], ["host-alerts"]],
   "device.changed": [["devices"], ["device-series"], ["topology"], ...AUDIT],
@@ -81,6 +84,7 @@ export function LiveEvents() {
       }
       const group = evt.data?.group;
       if (group && NOTICE_GROUP[group]) mark(NOTICE_GROUP[group]);
+      mark("alert.notice");
       const at = evt.at ?? Date.now();
       if (!evt.notice || Date.now() - at > TOAST_MAX_AGE) return;
       pushNotice({ id: e.lastEventId || `${at}-${evt.notice.title}`, ...evt.notice, at });

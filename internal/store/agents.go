@@ -265,6 +265,7 @@ func (s *Store) ClaimSilentAgents(ctx context.Context, silentFor time.Duration) 
 		UPDATE probe_agents a SET offline_since = a.last_seen_at
 		WHERE a.secret_hash IS NOT NULL AND a.offline_since IS NULL
 			AND a.last_seen_at < NOW() - make_interval(secs => $1)
+			AND NOT `+everythingInMaintenanceSQL("a.workspace_id")+`
 			AND (EXISTS (SELECT 1 FROM monitor_locations l JOIN monitors m ON m.id = l.monitor_id WHERE l.agent_id = a.id AND m.enabled)
 				OR EXISTS (SELECT 1 FROM network_devices d WHERE d.agent_id = a.id AND d.enabled))
 		RETURNING `+agentColumns+`,

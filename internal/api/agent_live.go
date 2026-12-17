@@ -383,6 +383,7 @@ func (srv *Server) handleMonitorRun(w http.ResponseWriter, r *http.Request) {
 		runs := 0
 		for _, loc := range m.Locations {
 			if loc.AgentID == 0 {
+				m.CloudDown = loc.Status == "down"
 				srv.background.Add(1)
 				go func(m store.Monitor) {
 					defer srv.background.Done()

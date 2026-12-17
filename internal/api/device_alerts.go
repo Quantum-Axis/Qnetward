@@ -27,6 +27,13 @@ func (srv *Server) sendDeviceAlerts(change store.DeviceChange) bool {
 			unreachable = true
 			continue
 		}
+		key := fmt.Sprintf("device:%d", change.Device.ID)
+		if c.Interface != "" {
+			key = fmt.Sprintf("interface:%d:%s", change.Device.ID, c.Interface)
+		}
+		if srv.snoozed(change.Device.WorkspaceID, key) {
+			continue
+		}
 		in, event := deviceAlert(change.Device, c, srv.buildConfiguredDashboardURL("devices"))
 		if c.Interface == "" && !c.Reported {
 			// Channels only heard about the device in front of this one.
@@ -58,6 +65,11 @@ func (srv *Server) watchOutages(ctx context.Context) {
 // reportOutages sends one alert for each failure in a workspace, naming the
 // device that failed and the ones that went down with it.
 func (srv *Server) reportOutages(ctx context.Context, workspaceID int64) {
+	// During planned maintenance they stay unreported, and watchOutages
+	// returns to them when it is over.
+	if quiet, err := srv.store.InMaintenance(ctx, workspaceID); err != nil || quiet {
+		return
+	}
 	devices, states, err := srv.store.Outages(ctx, workspaceID)
 	if err != nil {
 		log.Printf("reading device outages for workspace %d failed: %v", workspaceID, err)
@@ -83,6 +95,9 @@ func (srv *Server) reportOutages(ctx context.Context, workspaceID int64) {
 			continue // another server sent it, or they answered just now
 		}
 		sent = true
+		if srv.snoozed(workspaceID, fmt.Sprintf("device:%d", o.Root.ID)) {
+			continue
+		}
 		in := outageAlert(o, srv.buildConfiguredDashboardURL("topology"))
 		// Devices that join a failure already reported aren't news to channels.
 		_, known := states[o.Root.ID]

@@ -486,6 +486,10 @@ export type MonitorCheck = {
   error?: string;
   /** The probe agent that ran the check; absent when the server did. */
   agent_id?: number | null;
+  /** How many tries it took: a failed check is tried again before it counts. */
+  attempts?: number;
+  /** Ran during planned maintenance, so it doesn't count towards uptime. */
+  maintenance?: boolean;
 };
 
 export type MonitorProtocol = "http" | "tcpping" | "ping";
@@ -511,11 +515,50 @@ export type Monitor = {
   created_at: string;
   uptime_24h?: number | null;
   recent_checks: MonitorCheck[];
+  /** Planned maintenance covers it right now, so nobody is alerted. */
+  maintenance?: boolean;
   /** The places the monitor runs from, Qnetward's servers first. */
   locations: MonitorLocation[];
   /** The plan doesn't cover this one now, so it waits. */
   over_plan?: boolean;
 };
+
+export type MaintenanceWindow = {
+  id: number;
+  title: string;
+  /** The first one, when it repeats. */
+  starts_at: string;
+  ends_at: string;
+  repeats: "none" | "daily" | "weekly";
+  everything: boolean;
+  monitor_ids: number[];
+  public: boolean;
+  created_at: string;
+  active: boolean;
+  /** The running or next occurrence; absent once it's all over. */
+  next_start?: string | null;
+  next_end?: string | null;
+};
+
+export type MaintenanceListResponse = { windows: MaintenanceWindow[] };
+
+/** Something that is wrong right now, whichever kind of alert it came from. */
+export type OpenAlert = {
+  key: string;
+  group: string;
+  title: string;
+  detail?: string;
+  since: string;
+  href: string;
+  acked_by?: string;
+  acked_at?: string | null;
+  snoozed_by?: string;
+  snoozed_until?: string | null;
+  /** Cleared up while snoozed; listed until the snooze ends. */
+  resolved?: boolean;
+};
+
+export type OpenAlertsResponse = { alerts: OpenAlert[] };
 
 export type MonitorLocation = {
   /** 0 for Qnetward's servers, otherwise a probe agent's id. */
@@ -669,14 +712,24 @@ export type StatusPageListResponse = { pages: StatusPage[]; limit: number };
 
 export type PublicStatusComponent = {
   name: string;
-  status: "up" | "down" | "pending" | "paused";
+  status: "up" | "down" | "pending" | "paused" | "maintenance";
   last_checked_at?: string | null;
   days: { date: string; checks: number; failed: number }[];
 };
 
+export type PublicMaintenance = { title: string; starts_at: string; ends_at: string; active: boolean; components: string[] | null };
+
 export type PublicStatusResponse = {
-  page: { slug: string; title: string; description: string; components: PublicStatusComponent[]; updated_at: string };
-  status: "operational" | "degraded" | "outage" | "unknown";
+  page: {
+    slug: string;
+    title: string;
+    description: string;
+    components: PublicStatusComponent[];
+    /** Planned work that is running or starts within a week. */
+    maintenance?: PublicMaintenance[] | null;
+    updated_at: string;
+  };
+  status: "operational" | "maintenance" | "degraded" | "outage" | "unknown";
   days: number;
 };
 

@@ -2,6 +2,7 @@ import {
   Activity,
   BadgeCheck,
   Bell,
+  BellRing,
   Bot,
   Boxes,
   Building2,
@@ -36,6 +37,7 @@ import {
   Users,
   Waypoints,
   Workflow,
+  Wrench,
   Zap,
   type AppIcon,
 } from "@/components/icons";
@@ -69,11 +71,13 @@ export const navSections: NavSection[] = [
   {
     label: "Monitoring",
     items: [
+      { href: "/open-alerts", label: "Open alerts", icon: BellRing, keywords: "firing down acknowledge snooze on it" },
       { href: "/monitors", label: "Monitors", icon: Radio, keywords: "uptime scheduled checks down" },
       { href: "/agents", label: "Probe agents", icon: RadioTower, keywords: "regions enroll vantage private network" },
       { href: "/status-pages", label: "Status pages", icon: BadgeCheck, keywords: "public uptime sla customers incident" },
       { href: "/history", label: "History", icon: History, keywords: "results export csv" },
       { href: "/alerts", label: "Alert rules", icon: Bell, keywords: "notifications thresholds email" },
+      { href: "/maintenance", label: "Maintenance", icon: Wrench, keywords: "planned work window silence mute quiet" },
     ],
   },
   {

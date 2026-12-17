@@ -32,6 +32,9 @@ func (srv *Server) watchAgents(ctx context.Context) {
 	for _, a := range silent {
 		in := agentOfflineAlert(a, srv.buildConfiguredDashboardURL("agents"))
 		srv.events.publish(a.WorkspaceID, liveEvent{Type: "agent.changed"})
+		if srv.snoozed(a.WorkspaceID, fmt.Sprintf("agent:%d", a.ID)) {
+			continue
+		}
 		srv.notifyChannels(a.WorkspaceID, store.ChannelEventAgents, toNotice(in, "agent.offline"))
 		srv.emailAlert(in)
 	}
@@ -42,6 +45,9 @@ func (srv *Server) watchAgents(ctx context.Context) {
 func (srv *Server) agentBackOnline(agent store.Agent) {
 	in := agentOnlineAlert(agent, srv.buildConfiguredDashboardURL("agents"))
 	srv.events.publish(agent.WorkspaceID, liveEvent{Type: "agent.changed"})
+	if srv.snoozed(agent.WorkspaceID, fmt.Sprintf("agent:%d", agent.ID)) {
+		return
+	}
 	srv.notifyChannels(agent.WorkspaceID, store.ChannelEventAgents, toNotice(in, "agent.online"))
 	if srv.mailer == nil || srv.store == nil {
 		return

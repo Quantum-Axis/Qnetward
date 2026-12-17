@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"qnetward/internal/topology"
 )
 
 // A device is added with sealed credentials, handed to its agent with them,
@@ -103,6 +105,44 @@ func TestNetworkDevices(t *testing.T) {
 	rr = call(testSrv.handleDevices, http.MethodGet, "/api/devices", "", cookie, "")
 	if !strings.Contains(rr.Body.String(), `"status": "down"`) || !strings.Contains(rr.Body.String(), `"no answer"`) || !strings.Contains(rr.Body.String(), `"Gi1"`) {
 		t.Fatalf("down keeps the last interfaces and shows why: %s", rr.Body.String())
+	}
+
+	// Neighbors make the map. When a link drops the switch forgets its
+	// neighbor, but the map keeps the cable and shows it down.
+	topo := func() topology.Graph {
+		t.Helper()
+		rr := call(testSrv.handleTopology, http.MethodGet, "/api/topology", "", cookie, "")
+		var g topology.Graph
+		if err := json.Unmarshal(rr.Body.Bytes(), &g); rr.Code != http.StatusOK || err != nil {
+			t.Fatalf("topology: %d %s", rr.Code, rr.Body.String())
+		}
+		return g
+	}
+	if g := topo(); len(g.Nodes) != 1 || len(g.Links) != 0 || g.Unread != 1 {
+		t.Fatalf("before neighbors are read: %+v", g)
+	}
+	hear := func(at time.Time, oper, neighbors string) {
+		t.Helper()
+		body := fmt.Sprintf(`{"samples":[{"device_id":%d,"at":%q,"reachable":true,"interfaces":[{"index":1,"name":"Gi1","admin":"up","oper":%q}]%s}]}`, dev.ID, at.Format(time.RFC3339), oper, neighbors)
+		if rr := call(testSrv.handleAgentDevices, http.MethodPost, "/api/agent/devices", enrolled.Secret, nil, body); !strings.Contains(rr.Body.String(), `"accepted": 1`) {
+			t.Fatalf("neighbors: %s", rr.Body.String())
+		}
+	}
+	hear(now.Add(time.Second), "up", `,"neighbors":{"chassis_id":"aa","list":[{"local_if":"Gi1","protocol":"lldp","chassis_id":"bb","port_id":"eth0","name":"nas","capabilities":["station","bogus"]}]}`)
+	if g := topo(); len(g.Nodes) != 2 || len(g.Links) != 1 || g.Links[0].Status != "up" || g.Nodes[1].Name != "nas" || g.Nodes[1].Kind != "host" || g.Unread != 0 {
+		t.Fatalf("the neighbor is on the map: %+v", g)
+	}
+	hear(now.Add(2*time.Second), "up", "")
+	hear(now.Add(3*time.Second), "down", `,"neighbors":{"chassis_id":"aa","list":[]}`)
+	if g := topo(); len(g.Links) != 1 || g.Links[0].Status != "down" {
+		t.Fatalf("a dropped link stays on the map: %+v", g)
+	}
+	hear(now.Add(4*time.Second), "up", `,"neighbors":{"chassis_id":"aa","list":[]}`)
+	if g := topo(); len(g.Links) != 0 {
+		t.Fatalf("a link that is up with no neighbor is gone: %+v", g)
+	}
+	if rr := call(testSrv.handleTopology, http.MethodGet, "/api/topology", "", otherCookie, ""); strings.Contains(rr.Body.String(), "core-sw") {
+		t.Fatalf("another workspace must not see the map: %s", rr.Body.String())
 	}
 
 	// Renaming without credentials keeps them.

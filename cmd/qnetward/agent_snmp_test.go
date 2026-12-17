@@ -30,7 +30,7 @@ func TestDevicePollerReadsSwitch(t *testing.T) {
 	p := newDevicePoller()
 	job := deviceJob{DeviceID: 7, Address: host, Port: port, Version: "2c", Community: "public", IntervalSeconds: 60}
 	ctx := context.Background()
-	first := p.poll(ctx, job)
+	first := p.poll(ctx, job, false)
 	if !first.Reachable || first.Error != "" || first.Sys == nil || first.Sys.Name != "core-sw-1" || first.Sys.UptimeS < 12*86400 {
 		t.Fatalf("first poll: %+v sys %+v", first, first.Sys)
 	}
@@ -39,13 +39,13 @@ func TestDevicePollerReadsSwitch(t *testing.T) {
 		t.Fatalf("interfaces: %+v", first.Interfaces)
 	}
 	time.Sleep(1500 * time.Millisecond)
-	second := p.poll(ctx, job)
+	second := p.poll(ctx, job, false)
 	in := second.Interfaces[0].InBps
 	if !second.Interfaces[0].HasRates || in < 60_000_000 || in > 100_000_000 {
 		t.Fatalf("rate near 80 Mbit/s: %+v", second.Interfaces[0])
 	}
 
-	bad := p.poll(ctx, deviceJob{DeviceID: 8, Address: host, Port: port, Version: "2c", Community: "wrong"})
+	bad := p.poll(ctx, deviceJob{DeviceID: 8, Address: host, Port: port, Version: "2c", Community: "wrong"}, false)
 	if bad.Reachable || bad.Error == "" {
 		t.Fatalf("a wrong community is unreachable with a reason: %+v", bad)
 	}

@@ -954,6 +954,25 @@ paths:
         '429':
           $ref: '#/components/responses/TooManyRequests'
       operationId: deleteDevices
+  /api/topology:
+    get:
+      tags:
+      - Network devices
+      summary: Get the network map
+      description: Needs the `read` scope. Machines and the links between them, from what your network devices report over LLDP and CDP. Neighbors
+        are read every five minutes; link state and traffic update with each poll.
+      responses:
+        '200':
+          description: The map.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Topology'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+      operationId: getTopology
   /api/security/compliance:
     get:
       tags:
@@ -3018,6 +3037,118 @@ components:
         has_rates:
           type: boolean
           description: False on the first poll, before there's a previous reading.
+    TopologyEnd:
+      type: object
+      properties:
+        node:
+          type: string
+          description: A node's id.
+        interface:
+          type: string
+    Topology:
+      type: object
+      properties:
+        nodes:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              device_id:
+                type: integer
+                description: The network device's id. Missing when the machine was heard by one of your devices but isn't monitored.
+              name:
+                type: string
+              address:
+                type: string
+              descr:
+                type: string
+              kind:
+                type: string
+                enum:
+                - router
+                - switch
+                - firewall
+                - ap
+                - phone
+                - host
+                - unknown
+              status:
+                type: string
+                enum:
+                - up
+                - down
+                - unknown
+                - discovered
+        links:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+                description: Stable only within one response.
+              a:
+                $ref: '#/components/schemas/TopologyEnd'
+              b:
+                $ref: '#/components/schemas/TopologyEnd'
+              status:
+                type: string
+                enum:
+                - up
+                - down
+                - unknown
+              protocol:
+                type: string
+                enum:
+                - lldp
+                - cdp
+              speed_bps:
+                type: integer
+              a_to_b_bps:
+                type: number
+              b_to_a_bps:
+                type: number
+              errors_ps:
+                type: number
+              has_rates:
+                type: boolean
+              seen_at:
+                type: string
+                format: date-time
+        unread:
+          type: integer
+          description: Devices whose neighbors haven't been read yet.
+      example:
+        nodes:
+        - id: device-5
+          device_id: 5
+          name: core-switch
+          address: 10.0.0.2
+          kind: switch
+          status: up
+        - id: found-00:04:f2:05:05:05
+          name: desk-phone
+          kind: phone
+          status: discovered
+        links:
+        - id: link-1
+          a:
+            node: device-5
+            interface: Gi1/0/12
+          b:
+            node: found-00:04:f2:05:05:05
+            interface: eth0
+          status: up
+          protocol: lldp
+          speed_bps: 1000000000
+          a_to_b_bps: 84000
+          b_to_a_bps: 81000
+          errors_ps: 0
+          has_rates: true
+          seen_at: '2026-12-17T10:07:00Z'
+        unread: 0
     NetworkDevice:
       type: object
       properties:

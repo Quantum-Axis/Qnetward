@@ -84,7 +84,7 @@ export const roadmap: RoadmapPhase[] = [
       { name: "Host metrics and alerts", status: "shipped" },
       { name: "Network devices over SNMP", status: "shipped" },
       { name: "Device alerts", status: "shipped" },
-      { name: "Live network topology", status: "planned" },
+      { name: "Live network topology", status: "shipped" },
       { name: "Traffic flows", status: "planned" },
       { name: "Logs and cloud accounts", status: "planned" },
     ],

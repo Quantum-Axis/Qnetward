@@ -50,6 +50,10 @@ type NetworkDevice struct {
 	NotifyEmail      string   `json:"notify_email"`
 	// Alerts lists what is firing now.
 	Alerts []DeviceAlertFiring `json:"alerts"`
+	// Neighbors is who the device is connected to; see internal/topology.
+	Neighbors     []DeviceNeighbor `json:"-"`
+	NeighborsRead bool             `json:"-"` // false until an agent has read them
+	ChassisID     string           `json:"-"`
 	// OverPlan is set on lists when the workspace's plan doesn't cover this
 	// one, so it waits (see plan_caps.go).
 	OverPlan bool `json:"over_plan,omitempty"`
@@ -60,17 +64,17 @@ const deviceColumns = `d.id, d.workspace_id, COALESCE(d.created_by, 0), d.agent_
 	d.interval_seconds, d.enabled, d.status, d.last_polled_at, d.last_error, d.sys, d.interfaces, d.created_at,
 	d.alert_unreachable, d.alert_interfaces, d.notify_email,
 	COALESCE((SELECT jsonb_agg(jsonb_build_object('interface', st.interface, 'firing_since', st.firing_since) ORDER BY st.interface)
-		FROM device_alert_states st WHERE st.device_id = d.id), '[]'::jsonb)`
+		FROM device_alert_states st WHERE st.device_id = d.id), '[]'::jsonb), d.neighbors, d.chassis_id`
 
 const deviceFrom = ` FROM network_devices d LEFT JOIN probe_agents a ON a.id = d.agent_id`
 
 func scanDevice(row interface{ Scan(...any) error }, d *NetworkDevice) error {
 	var agent sql.NullInt64
 	var polled sql.NullTime
-	var sys, ifs, watched, alerts []byte
+	var sys, ifs, watched, alerts, neighbors []byte
 	if err := row.Scan(&d.ID, &d.WorkspaceID, &d.UserID, &agent, &d.AgentName, &d.AgentOnline, &d.Name, &d.Address, &d.Port, &d.Version, &d.CredentialsEnc,
 		&d.IntervalSeconds, &d.Enabled, &d.Status, &polled, &d.LastError, &sys, &ifs, &d.CreatedAt,
-		&d.AlertUnreachable, &watched, &d.NotifyEmail, &alerts); err != nil {
+		&d.AlertUnreachable, &watched, &d.NotifyEmail, &alerts, &neighbors, &d.ChassisID); err != nil {
 		return err
 	}
 	d.AlertInterfaces, d.Alerts = []string{}, []DeviceAlertFiring{}
@@ -79,6 +83,12 @@ func scanDevice(row interface{ Scan(...any) error }, d *NetworkDevice) error {
 	}
 	if err := json.Unmarshal(alerts, &d.Alerts); err != nil {
 		return err
+	}
+	if len(neighbors) > 0 {
+		d.NeighborsRead = true
+		if err := json.Unmarshal(neighbors, &d.Neighbors); err != nil {
+			return err
+		}
 	}
 	if agent.Valid {
 		id := agent.Int64
@@ -191,6 +201,8 @@ func (s *Store) SaveDevice(ctx context.Context, d NetworkDevice, limit int) (Net
 				credentials_enc = COALESCE(NULLIF($8, ''), credentials_enc),
 				interval_seconds = $9, enabled = $10,
 				alert_unreachable = $11, alert_interfaces = $12::jsonb, notify_email = $13, failed_polls = 0,
+				neighbors = CASE WHEN address <> $5 OR port <> $6 THEN NULL ELSE neighbors END,
+				chassis_id = CASE WHEN address <> $5 OR port <> $6 THEN '' ELSE chassis_id END,
 				status = CASE WHEN address <> $5 OR port <> $6 OR version <> $7 OR $8 <> '' OR agent_id IS DISTINCT FROM $3 THEN 'unknown' ELSE status END
 			WHERE id = $1 AND workspace_id = $2 RETURNING id`,
 			d.ID, d.WorkspaceID, d.AgentID, d.Name, d.Address, d.Port, d.Version, d.CredentialsEnc, d.IntervalSeconds, d.Enabled,
@@ -345,6 +357,8 @@ type DeviceSample struct {
 	RTTMs      float64    `json:"rtt_ms"`
 	Sys        *DeviceSys `json:"sys,omitempty"`
 	Interfaces []DeviceIf `json:"interfaces"`
+	// Neighbors is set on the polls that read them.
+	Neighbors *DeviceNeighbors `json:"neighbors,omitempty"`
 }
 
 func clip(s string, n int) string {
@@ -392,7 +406,11 @@ func (s *DeviceSample) Clean() {
 		f.InErrorsPS, f.OutErrorsPS = finiteNonNeg(f.InErrorsPS), finiteNonNeg(f.OutErrorsPS)
 		f.InDiscardsPS, f.OutDiscardsPS = finiteNonNeg(f.InDiscardsPS), finiteNonNeg(f.OutDiscardsPS)
 	}
+	if s.Neighbors != nil {
+		s.Neighbors.clean()
+	}
 	if !s.Reachable {
+		s.Neighbors = nil
 		s.Interfaces = nil
 		s.Sys = nil
 	}
@@ -420,10 +438,10 @@ func (s *Store) RecordDeviceSample(ctx context.Context, agentID, workspaceID int
 	}
 	defer func() { _ = tx.Rollback() }()
 	var ch DeviceChange
-	var prevIfs []byte
+	var prevIfs, prevNeighbors []byte
 	var polled sql.NullTime
-	err = tx.QueryRowContext(ctx, `SELECT status, interfaces, last_polled_at FROM network_devices WHERE id = $1 AND agent_id = $2 AND workspace_id = $3 FOR UPDATE`,
-		sm.DeviceID, agentID, workspaceID).Scan(&ch.OldStatus, &prevIfs, &polled)
+	err = tx.QueryRowContext(ctx, `SELECT status, interfaces, last_polled_at, neighbors FROM network_devices WHERE id = $1 AND agent_id = $2 AND workspace_id = $3 FOR UPDATE`,
+		sm.DeviceID, agentID, workspaceID).Scan(&ch.OldStatus, &prevIfs, &polled, &prevNeighbors)
 	if errors.Is(err, sql.ErrNoRows) {
 		return DeviceChange{}, ErrDeviceNotFound
 	}
@@ -472,24 +490,34 @@ func (s *Store) RecordDeviceSample(ctx context.Context, agentID, workspaceID int
 		return ch, tx.Commit()
 	}
 	ch.NewStatus = "down"
-	var sys, ifs any
+	var sys, ifs, neighbors, chassis any
 	if sm.Reachable {
 		ch.NewStatus = "up"
 		b, _ := json.Marshal(sm.Sys)
 		sys = string(b)
 		b, _ = json.Marshal(sm.Interfaces)
 		ifs = string(b)
+		if sm.Neighbors != nil {
+			var prev []DeviceNeighbor
+			if len(prevNeighbors) > 0 {
+				_ = json.Unmarshal(prevNeighbors, &prev)
+			}
+			b, _ = json.Marshal(mergeNeighbors(prev, sm.Neighbors.List, sm.Interfaces, sm.At))
+			neighbors, chassis = string(b), sm.Neighbors.ChassisID
+		}
 	}
 	var failed int
 	if err := scanDevice(scanWithExtra{tx.QueryRowContext(ctx, `
 		WITH upd AS (
 			UPDATE network_devices SET status = $2, last_polled_at = $3, last_error = $4,
 				failed_polls = CASE WHEN $2 = 'up' THEN 0 ELSE failed_polls + 1 END,
-				sys = COALESCE($5::jsonb, sys), interfaces = COALESCE($6::jsonb, interfaces)
+				sys = COALESCE($5::jsonb, sys), interfaces = COALESCE($6::jsonb, interfaces),
+				neighbors = COALESCE($7::jsonb, neighbors), chassis_id = COALESCE($8, chassis_id),
+				neighbors_at = CASE WHEN $7::jsonb IS NULL THEN neighbors_at ELSE $3 END
 			WHERE id = $1 RETURNING *
 		)
 		SELECT `+strings.ReplaceAll(deviceColumns, "d.", "u.")+`, u.failed_polls FROM upd u LEFT JOIN probe_agents a ON a.id = u.agent_id`,
-		sm.DeviceID, ch.NewStatus, sm.At, sm.Error, sys, ifs), []any{&failed}}, &ch.Device); err != nil {
+		sm.DeviceID, ch.NewStatus, sm.At, sm.Error, sys, ifs, neighbors, chassis), []any{&failed}}, &ch.Device); err != nil {
 		return DeviceChange{}, err
 	}
 	if ch.Alerts, err = deviceAlertChanges(ctx, tx, ch.Device, failed, ch.Interfaces, sm); err != nil {

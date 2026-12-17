@@ -7,6 +7,17 @@ type Entry = { date: string; title: string; body: string; items: string[]; link?
 // Newest first. Each entry is what shipped that day, in the words a user would use.
 const entries: Entry[] = [
   {
+    date: "2026-12-17",
+    title: "Know your network, and when it breaks",
+    body: "Routers and switches now tell you when something is wrong, and show how they're cabled together.",
+    items: [
+      "A topology map that draws itself from LLDP and CDP, with each link's state and traffic",
+      "Alerts when a device stops answering, and when an interface you choose to watch goes down",
+      "Device alerts in Slack, Discord, Telegram, webhooks, and email",
+      "An offline alert for agents that only poll devices",
+    ],
+  },
+  {
     date: "2026-11-15",
     title: "New developer docs",
     body: "The API docs are rebuilt around how people actually use them: a short path to the first request, then the details.",

@@ -67,6 +67,8 @@ type deviceSample struct {
 	RTTMs      float64    `json:"rtt_ms"`
 	Sys        *deviceSys `json:"sys,omitempty"`
 	Interfaces []deviceIf `json:"interfaces"`
+	// Neighbors is set on the polls that read them.
+	Neighbors *deviceNeighbors `json:"neighbors,omitempty"`
 }
 
 const (
@@ -96,11 +98,13 @@ type devicePoller struct {
 	running map[int64]bool
 	prev    map[int64]map[int]counters
 	prevAt  map[int64]time.Time
-	results []deviceSample
+	// neighborsAt is when each device's neighbors were last read.
+	neighborsAt map[int64]time.Time
+	results     []deviceSample
 }
 
 func newDevicePoller() *devicePoller {
-	return &devicePoller{jobs: map[int64]deviceJob{}, next: map[int64]time.Time{}, running: map[int64]bool{}, prev: map[int64]map[int]counters{}, prevAt: map[int64]time.Time{}}
+	return &devicePoller{jobs: map[int64]deviceJob{}, next: map[int64]time.Time{}, running: map[int64]bool{}, prev: map[int64]map[int]counters{}, prevAt: map[int64]time.Time{}, neighborsAt: map[int64]time.Time{}}
 }
 
 // sync replaces the device list, keeping the schedule and counters of
@@ -114,6 +118,7 @@ func (p *devicePoller) sync(jobs []deviceJob) {
 		if old, ok := p.jobs[j.DeviceID]; !ok || old != j {
 			p.next[j.DeviceID] = time.Now()
 			delete(p.prev, j.DeviceID)
+			delete(p.neighborsAt, j.DeviceID)
 		}
 		p.jobs[j.DeviceID] = j
 	}
@@ -123,6 +128,7 @@ func (p *devicePoller) sync(jobs []deviceJob) {
 			delete(p.next, id)
 			delete(p.prev, id)
 			delete(p.prevAt, id)
+			delete(p.neighborsAt, id)
 		}
 	}
 }
@@ -157,6 +163,7 @@ func (p *devicePoller) startDue(ctx context.Context, wg *sync.WaitGroup) {
 	now := time.Now()
 	p.mu.Lock()
 	var due []deviceJob
+	neighbors := map[int64]bool{}
 	for id, j := range p.jobs {
 		if !p.running[id] && !now.Before(p.next[id]) {
 			p.running[id] = true
@@ -166,6 +173,7 @@ func (p *devicePoller) startDue(ctx context.Context, wg *sync.WaitGroup) {
 			}
 			p.next[id] = now.Add(every)
 			due = append(due, j)
+			neighbors[id] = now.Sub(p.neighborsAt[id]) >= neighborsEvery
 		}
 	}
 	p.mu.Unlock()
@@ -173,8 +181,11 @@ func (p *devicePoller) startDue(ctx context.Context, wg *sync.WaitGroup) {
 		wg.Add(1)
 		go func(j deviceJob) {
 			defer wg.Done()
-			s := p.poll(ctx, j)
+			s := p.poll(ctx, j, neighbors[j.DeviceID])
 			p.mu.Lock()
+			if s.Neighbors != nil {
+				p.neighborsAt[j.DeviceID] = now
+			}
 			delete(p.running, j.DeviceID)
 			if _, still := p.jobs[j.DeviceID]; still {
 				p.results = append(p.results, s)
@@ -256,8 +267,9 @@ func snmpClient(ctx context.Context, j deviceJob) (*gosnmp.GoSNMP, error) {
 	return g, g.Connect()
 }
 
-// poll reads a device's system group and interface tables.
-func (p *devicePoller) poll(ctx context.Context, j deviceJob) deviceSample {
+// poll reads a device's system group and interface tables, and who it is
+// connected to when neighbors is set.
+func (p *devicePoller) poll(ctx context.Context, j deviceJob, neighbors bool) deviceSample {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	now := time.Now()
@@ -414,6 +426,9 @@ func (p *devicePoller) poll(ctx context.Context, j deviceJob) deviceSample {
 		s.Interfaces = append(s.Interfaces, *f)
 	}
 	sort.Slice(s.Interfaces, func(a, b int) bool { return s.Interfaces[a].Index < s.Interfaces[b].Index })
+	if neighbors && s.Error == "" {
+		s.Neighbors = readNeighbors(g, s.Sys, s.Interfaces)
+	}
 	return s
 }
 

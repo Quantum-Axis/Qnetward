@@ -187,3 +187,44 @@ func Switch(name string, start time.Time, ports []Port) func(now time.Time) []go
 		return d
 	}
 }
+
+// Neighbor is a machine a fake switch hears over LLDP.
+type Neighbor struct {
+	LocalPort    int    // the switch's LLDP port number
+	Chassis      []byte // a MAC address
+	Port         string // the neighbor's interface name
+	Name         string
+	Address      [4]byte // zero for none
+	Capabilities byte    // LLDP bits: 0x20 bridge, 0x08 router, 0x04 phone, 0x01 station
+}
+
+// LLDP builds the LLDP tables of a switch with the given MAC address, its
+// LLDP port numbers and their interface names, and its neighbors.
+func LLDP(chassis []byte, ports map[int]string, neighbors []Neighbor) []gosnmp.SnmpPDU {
+	const root = "1.0.8802.1.1.2.1."
+	text := func(oid string, v []byte) gosnmp.SnmpPDU {
+		return gosnmp.SnmpPDU{Name: root + oid, Type: gosnmp.OctetString, Value: v}
+	}
+	num := func(oid string, v int) gosnmp.SnmpPDU {
+		return gosnmp.SnmpPDU{Name: root + oid, Type: gosnmp.Integer, Value: v}
+	}
+	d := []gosnmp.SnmpPDU{num("3.1.0", 4), text("3.2.0", chassis)}
+	for n, name := range ports {
+		i := strconv.Itoa(n)
+		d = append(d, num("3.7.1.2."+i, 5), text("3.7.1.3."+i, []byte(name)), text("3.7.1.4."+i, []byte(name)))
+	}
+	for i, n := range neighbors {
+		row := "0." + strconv.Itoa(n.LocalPort) + "." + strconv.Itoa(i+1)
+		d = append(d, num("4.1.1.4."+row, 4), text("4.1.1.5."+row, n.Chassis), num("4.1.1.6."+row, 5), text("4.1.1.7."+row, []byte(n.Port)),
+			text("4.1.1.9."+row, []byte(n.Name)), text("4.1.1.12."+row, []byte{n.Capabilities, 0}))
+		if n.Address != [4]byte{} {
+			a := n.Address
+			addr := ".1.4"
+			for _, b := range a {
+				addr += "." + strconv.Itoa(int(b))
+			}
+			d = append(d, num("4.2.1.3."+row+addr, 2))
+		}
+	}
+	return d
+}

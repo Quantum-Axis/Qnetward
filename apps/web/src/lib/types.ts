@@ -1069,6 +1069,34 @@ export type NetworkDevice = {
 
 export type DeviceListResponse = { devices: NetworkDevice[]; limit: number };
 
+export type TopologyNode = {
+  id: string;
+  /** Set when the workspace monitors this device. */
+  device_id?: number;
+  name: string;
+  address?: string;
+  descr?: string;
+  kind: "router" | "switch" | "firewall" | "ap" | "phone" | "host" | "unknown";
+  status: "up" | "down" | "unknown" | "discovered";
+};
+
+export type TopologyLink = {
+  id: string;
+  a: { node: string; interface?: string };
+  b: { node: string; interface?: string };
+  status: "up" | "down" | "unknown";
+  protocol: "lldp" | "cdp";
+  speed_bps: number;
+  a_to_b_bps: number;
+  b_to_a_bps: number;
+  errors_ps: number;
+  has_rates: boolean;
+  seen_at: string;
+};
+
+/** unread counts devices whose neighbors no agent has read yet. */
+export type TopologyResponse = { nodes: TopologyNode[]; links: TopologyLink[]; unread: number };
+
 export type DevicePoint = { at: string; in_bps: number; out_bps: number; errors_ps: number; rtt_ms?: number; up: number };
 
 export type DeviceSeriesResponse = { points: DevicePoint[]; range: string; bucket_seconds: number };

@@ -20,7 +20,7 @@ import (
 )
 
 // agentVersion is reported to the console with every heartbeat.
-const agentVersion = "0.4.0"
+const agentVersion = "0.5.0"
 
 // agentState is what an enrolled agent keeps between runs. The secret is as
 // good as a password for this agent, so the file is readable by its owner only.
@@ -227,7 +227,7 @@ func agentMain(ctx context.Context, server, token, stateDir string, once bool, o
 				go func(id int64, job deviceJob, every time.Duration) {
 					defer wg.Done()
 					start := time.Now()
-					s := devices.poll(ctx, job)
+					s := devices.poll(ctx, job, false)
 					_ = link.send(map[string]any{"type": "device_sample", "device": s})
 					// Keep to the requested pace even when a poll is quick.
 					if rest := every - time.Since(start); rest > 0 {

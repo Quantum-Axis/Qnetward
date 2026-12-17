@@ -72,6 +72,7 @@ import {
   PaperPlaneTilt as PhPaperPlaneTilt,
   Path as PhPath,
   PencilSimple as PhPencilSimple,
+  Phone as PhPhone,
   Play as PhPlay,
   Plug as PhPlug,
   PlugsConnected as PhPlugsConnected,
@@ -104,6 +105,7 @@ import {
   Warning as PhWarning,
   Info as PhInfo,
   WebhooksLogo as PhWebhooksLogo,
+  WifiHigh as PhWifiHigh,
   WifiSlash as PhWifiSlash,
   X as PhX,
   XCircle as PhXCircle,
@@ -187,6 +189,7 @@ export const PanelLeftOpen = bold(PhSidebarSimple);
 export const Pencil = bold(PhPencilSimple);
 export const Play = bold(PhPlay);
 export const Plug = bold(PhPlug);
+export const Phone = bold(PhPhone);
 export const Plus = bold(PhPlus);
 export const Radar = bold(PhCrosshair);
 export const Radio = bold(PhBroadcast);
@@ -217,6 +220,7 @@ export const UserRound = bold(PhUserCircle);
 export const Users = bold(PhUsers);
 export const Waypoints = bold(PhGraph);
 export const Webhook = bold(PhWebhooksLogo);
+export const Wifi = bold(PhWifiHigh);
 export const WifiOff = bold(PhWifiSlash);
 export const Workflow = bold(PhFlowArrow);
 export const X = bold(PhX);

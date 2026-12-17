@@ -91,7 +91,10 @@ export function WelcomeHeader({
       <div>
         <h1 className="text-xl font-medium tracking-[-0.02em]">
           Welcome back{first ? ", " : ""}
-          {first ? <span className="text-[var(--lp-accent)]">{first}</span> : null}
+          {first ? <span className="text-[var(--lp-accent)]">{first}</span> : null}{" "}
+          <span className="lp-wave" aria-hidden="true">
+            👋
+          </span>
         </h1>
         <p className="mt-1 text-base text-[var(--lp-muted)]">
           {pct === null ? (

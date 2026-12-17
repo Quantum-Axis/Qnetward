@@ -474,6 +474,32 @@
   }
 }
 
+/* The greeting waves once when the page opens, then rests. */
+@keyframes lp-wave {
+  0%,
+  60%,
+  100% {
+    transform: rotate(0deg);
+  }
+  10%,
+  30% {
+    transform: rotate(14deg);
+  }
+  20%,
+  40% {
+    transform: rotate(-8deg);
+  }
+  50% {
+    transform: rotate(10deg);
+  }
+}
+
+.lp-console .lp-wave {
+  display: inline-block;
+  transform-origin: 70% 70%;
+  animation: lp-wave 1.8s ease-in-out 0.4s 1;
+}
+
 .lp-console .lp-value-good {
   animation: lp-value-up 1.2s ease-out;
 }
@@ -484,6 +510,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .lp-console .lp-signal-flash,
+  .lp-console .lp-wave,
   .lp-console .lp-value-good,
   .lp-console .lp-value-bad {
     animation: none;

@@ -5,11 +5,11 @@ import { OverPlanNote } from "@/components/app/over-plan-note";
 import Link from "next/link";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, HardDrive, Trash2 } from "@/components/icons";
+import { Bell, BellRing, ChevronDown, HardDrive, Trash2 } from "@/components/icons";
 import { apiRequest, ApiError } from "@/lib/api";
 import type { DeviceInterface, DeviceListResponse, DeviceSeriesResponse, NetworkDevice, ProbeAgentListResponse } from "@/lib/types";
 import { cn, formatDateTime } from "@/lib/utils";
-import { DefinitionList, PageHeader, Panel, RunStatus, StatStrip } from "@/components/tools/probe-ui";
+import { DefinitionList, PageHeader, Panel, RunStatus, StatStrip, Toggle } from "@/components/tools/probe-ui";
 import { Chart, formatUptime } from "@/features/hosts/hosts-workspace";
 import { useLiveInterval } from "@/lib/live";
 import { useLiveReadings } from "@/lib/live-bus";
@@ -240,6 +240,88 @@ function DeviceForm({ device, onDone }: { device?: NetworkDevice; onDone: () => 
   );
 }
 
+type AlertSettings = Partial<Pick<NetworkDevice, "alert_unreachable" | "alert_interfaces" | "notify_email">>;
+
+function useSaveAlerts(device: NetworkDevice) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (settings: AlertSettings) =>
+      apiRequest<NetworkDevice>("/api/devices", {
+        method: "POST",
+        body: JSON.stringify({
+          id: device.id,
+          name: device.name,
+          address: device.address,
+          port: device.port,
+          version: device.version,
+          agent_id: device.agent_id,
+          interval_seconds: device.interval_seconds,
+          enabled: device.enabled,
+          ...settings,
+        }),
+      }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["devices"] }),
+  });
+}
+
+function alertLabel(a: NetworkDevice["alerts"][number]) {
+  return a.interface ? `${a.interface} is down` : "Unreachable";
+}
+
+function DeviceAlerts({ device, save, canEdit }: { device: NetworkDevice; save: ReturnType<typeof useSaveAlerts>; canEdit: boolean }) {
+  const [email, setEmail] = useState(device.notify_email);
+  const watched = device.alert_interfaces;
+  return (
+    <section className="grid gap-3 rounded-xl border border-[var(--lp-border)] px-4 py-3.5" aria-label="Alerts">
+      <div className="flex flex-wrap items-start justify-between gap-x-8 gap-y-3">
+        <Toggle
+          label="Alert when unreachable"
+          description="After two missed polls in a row, and again when it answers"
+          checked={device.alert_unreachable}
+          disabled={!canEdit || save.isPending}
+          onChange={(e) => save.mutate({ alert_unreachable: e.target.checked })}
+        />
+        {canEdit ? (
+          <form
+            className="flex items-end gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              save.mutate({ notify_email: email.trim() });
+            }}
+          >
+            <label className="grid gap-1 text-xs text-[var(--lp-subtle)]">
+              Also email (optional)
+              <input className="h-8 w-56 px-2 text-sm" type="email" placeholder="network@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
+            </label>
+            {email.trim() !== device.notify_email ? (
+              <button type="submit" className="console-btn console-btn-secondary h-8 px-3 text-xs" disabled={save.isPending}>
+                Save
+              </button>
+            ) : null}
+          </form>
+        ) : null}
+      </div>
+      <p className="text-xs text-[var(--lp-subtle)]">
+        {watched.length ? `Watching ${watched.join(", ")}.` : "No interfaces watched. Use the bell beside an uplink or server port to hear when it goes down."} Alerts go to the channels in{" "}
+        <Link href="/workspace/integrations" className="text-[var(--lp-text)] hover:underline">
+          Integrations
+        </Link>{" "}
+        that include network devices.
+      </p>
+      {device.alerts.length ? (
+        <ul className="grid gap-1 text-xs text-[#ff8fb3]">
+          {device.alerts.map((a) => (
+            <li key={a.interface}>
+              {alertLabel(a)} since {formatDateTime(a.firing_since)}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {save.isError ? <p className="text-xs text-[#ff8fb3]">{(save.error as ApiError).message}</p> : null}
+    </section>
+  );
+}
+
 const ranges = ["1h", "6h", "24h", "7d"] as const;
 
 function DeviceDetail({ device, canEdit }: { device: NetworkDevice; canEdit: boolean }) {
@@ -257,6 +339,11 @@ function DeviceDetail({ device, canEdit }: { device: NetworkDevice; canEdit: boo
     mutationFn: () => apiRequest(`/api/devices?id=${device.id}`, { method: "DELETE" }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["devices"] }),
   });
+  const saveAlerts = useSaveAlerts(device);
+  const toggleWatch = (name: string) =>
+    saveAlerts.mutate({
+      alert_interfaces: device.alert_interfaces.includes(name) ? device.alert_interfaces.filter((n) => n !== name) : [...device.alert_interfaces, name],
+    });
   const data = (series.data?.points ?? []).map((p) => ({ ...p, ts: new Date(p.at).getTime() }));
   // Live mode: while this is open the agent polls every two seconds, and the
   // interface rates below come from those polls instead of the last stored one.
@@ -325,6 +412,8 @@ function DeviceDetail({ device, canEdit }: { device: NetworkDevice; canEdit: boo
         <Chart title={chosen ? `${chosen.name} errors per second` : "Errors per second"} data={data} series={[{ key: "errors_ps", label: "Errors", color: "#ff3d7f" }]} format={(v) => v.toFixed(2)} />
       </div>
 
+      <DeviceAlerts device={device} save={saveAlerts} canEdit={canEdit} />
+
       <div className="overflow-x-auto rounded-xl border border-[var(--lp-border)]">
         <table className="w-full min-w-[760px] text-xs">
           <thead className="text-left text-2xs uppercase tracking-wide text-[var(--lp-subtle)]">
@@ -336,12 +425,14 @@ function DeviceDetail({ device, canEdit }: { device: NetworkDevice; canEdit: boo
               <th className="px-3 py-2 text-right font-normal">Out</th>
               <th className="px-3 py-2 text-right font-normal">Use</th>
               <th className="px-3 py-2 text-right font-normal">Errors/s</th>
+              <th className="px-3 py-2 text-center font-normal">Alert</th>
             </tr>
           </thead>
           <tbody>
             {ifs.map((f) => {
               const use = utilization(f);
               const errs = f.in_errors_ps + f.out_errors_ps;
+              const isWatched = device.alert_interfaces.includes(f.name);
               return (
                 <tr
                   key={f.index}
@@ -360,12 +451,28 @@ function DeviceDetail({ device, canEdit }: { device: NetworkDevice; canEdit: boo
                   <td className="lp-mono px-3 py-2 text-right">{f.has_rates ? formatBits(f.out_bps) : "–"}</td>
                   <td className={cn("lp-mono px-3 py-2 text-right", use != null && use >= 80 ? "text-[#fcd34d]" : "")}>{use == null ? "–" : `${use.toFixed(use < 1 ? 1 : 0)}%`}</td>
                   <td className={cn("lp-mono px-3 py-2 text-right", errs > 0 ? "text-[#ff8fb3]" : "text-[var(--lp-subtle)]")}>{f.has_rates ? errs.toFixed(2) : "–"}</td>
+                  <td className="px-3 py-1 text-center">
+                    <button
+                      type="button"
+                      aria-pressed={isWatched}
+                      aria-label={`Alert when ${f.name} goes down`}
+                      title={isWatched ? "Alerts when it goes down. Click to stop." : "Alert when it goes down"}
+                      disabled={!canEdit || !f.name || saveAlerts.isPending}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleWatch(f.name);
+                      }}
+                      className={cn("rounded-md p-1.5 enabled:hover:bg-white/[0.08] disabled:cursor-default", isWatched ? "text-[var(--lp-text)]" : "text-[var(--lp-subtle)] opacity-50 enabled:hover:opacity-100")}
+                    >
+                      {isWatched ? <BellRing className="h-3.5 w-3.5" /> : <Bell className="h-3.5 w-3.5" />}
+                    </button>
+                  </td>
                 </tr>
               );
             })}
             {ifs.length === 0 ? (
               <tr>
-                <td colSpan={7} className="px-3 py-4 text-center text-[var(--lp-subtle)]">
+                <td colSpan={8} className="px-3 py-4 text-center text-[var(--lp-subtle)]">
                   No interfaces reported yet.
                 </td>
               </tr>
@@ -507,7 +614,15 @@ export function DevicesWorkspace() {
                             className="grid w-full grid-cols-[minmax(0,1.5fr)_minmax(0,1.3fr)_7rem_7rem_8rem_7rem_1.5rem] items-center gap-3 px-4 py-3 text-left text-sm hover:bg-white/[0.02]"
                           >
                             <span className="min-w-0">
-                              <span className="block truncate">{d.name}</span>
+                              <span className="flex items-center gap-1.5">
+                                <span className="truncate">{d.name}</span>
+                                {d.alerts.length ? (
+                                  <span className="shrink-0 text-[#ff8fb3]" title={d.alerts.map(alertLabel).join(", ")}>
+                                    <BellRing className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span className="sr-only">{d.alerts.map(alertLabel).join(", ")}</span>
+                                  </span>
+                                ) : null}
+                              </span>
                               <span className="lp-mono block truncate text-2xs text-[var(--lp-subtle)]">{d.address}</span>
                             </span>
                             <span className="truncate text-xs text-[var(--lp-muted)]" title={d.sys?.descr}>

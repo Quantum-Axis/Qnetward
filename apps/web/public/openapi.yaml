@@ -891,6 +891,21 @@ paths:
                   maximum: 3600
                 enabled:
                   type: boolean
+                alert_unreachable:
+                  type: boolean
+                  default: true
+                  description: Alert after two missed polls in a row. Left out on update, the alert fields keep what the device has.
+                alert_interfaces:
+                  type: array
+                  maxItems: 64
+                  items:
+                    type: string
+                  example:
+                  - Gi1/0/48
+                  description: Names of the interfaces that alert when they go down.
+                notify_email:
+                  type: string
+                  description: Emailed as well as the workspace's channels. Empty for none.
       responses:
         '200':
           description: The updated device.
@@ -3063,6 +3078,26 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DeviceInterface'
+        alert_unreachable:
+          type: boolean
+        alert_interfaces:
+          type: array
+          items:
+            type: string
+        notify_email:
+          type: string
+        alerts:
+          type: array
+          description: What is firing now.
+          items:
+            type: object
+            properties:
+              interface:
+                type: string
+                description: Empty when the device itself is unreachable.
+              firing_since:
+                type: string
+                format: date-time
         credentials:
           type: object
           properties:

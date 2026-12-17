@@ -75,6 +75,10 @@ type deviceRequest struct {
 	Version         string `json:"version"`
 	IntervalSeconds int    `json:"interval_seconds"`
 	Enabled         *bool  `json:"enabled"`
+	// Left out on update, these keep what the device has.
+	AlertUnreachable *bool     `json:"alert_unreachable"`
+	AlertInterfaces  *[]string `json:"alert_interfaces"`
+	NotifyEmail      *string   `json:"notify_email"`
 	deviceCredentials
 }
 
@@ -142,7 +146,25 @@ func (srv *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		d := store.NetworkDevice{ID: req.ID, WorkspaceID: user.WorkspaceID, UserID: user.ID, AgentID: req.AgentID, Name: req.Name, Address: req.Address,
-			Port: req.Port, Version: req.Version, IntervalSeconds: req.IntervalSeconds, Enabled: true}
+			Port: req.Port, Version: req.Version, IntervalSeconds: req.IntervalSeconds, Enabled: true, AlertUnreachable: true}
+		var old store.NetworkDevice
+		if req.ID != 0 {
+			var err error
+			if old, err = srv.store.GetDevice(ctx, user.WorkspaceID, req.ID); err != nil {
+				writeJSON(w, http.StatusNotFound, apiError{Error: store.ErrDeviceNotFound.Error()})
+				return
+			}
+			d.AlertUnreachable, d.AlertInterfaces, d.NotifyEmail = old.AlertUnreachable, old.AlertInterfaces, old.NotifyEmail
+		}
+		if req.AlertUnreachable != nil {
+			d.AlertUnreachable = *req.AlertUnreachable
+		}
+		if req.AlertInterfaces != nil {
+			d.AlertInterfaces = *req.AlertInterfaces
+		}
+		if req.NotifyEmail != nil {
+			d.NotifyEmail = *req.NotifyEmail
+		}
 		if d.AgentID != nil && *d.AgentID <= 0 {
 			d.AgentID = nil
 		}
@@ -152,11 +174,6 @@ func (srv *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 		creds := req.deviceCredentials
 		given := creds.Community != "" || creds.Username != "" || creds.AuthPassword != "" || creds.PrivPassword != ""
 		if req.ID != 0 && !given {
-			old, err := srv.store.GetDevice(ctx, user.WorkspaceID, req.ID)
-			if err != nil {
-				writeJSON(w, http.StatusNotFound, apiError{Error: store.ErrDeviceNotFound.Error()})
-				return
-			}
 			if old.Version != d.Version {
 				writeJSON(w, http.StatusBadRequest, apiError{Error: "enter the credentials for the new SNMP version"})
 				return
@@ -191,7 +208,8 @@ func (srv *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 			status, action = http.StatusCreated, "device.created"
 		}
 		srv.recordAudit(r, user.WorkspaceID, user.User, action, auditTarget{Type: "device", ID: strconv.FormatInt(saved.ID, 10), Label: saved.Name},
-			map[string]any{"address": saved.Address, "version": saved.Version, "credentials_changed": d.CredentialsEnc != ""})
+			map[string]any{"address": saved.Address, "version": saved.Version, "credentials_changed": d.CredentialsEnc != "",
+				"alert_unreachable": saved.AlertUnreachable, "alert_interfaces": len(saved.AlertInterfaces)})
 		srv.events.publish(user.WorkspaceID, liveEvent{Type: "device.changed"})
 		writeJSON(w, status, srv.viewDevice(saved))
 	case http.MethodDelete:
@@ -339,7 +357,7 @@ func (srv *Server) handleAgentDevices(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		s.Clean()
-		_, err := srv.store.RecordDeviceSample(ctx, agent.ID, agent.WorkspaceID, s)
+		change, err := srv.store.RecordDeviceSample(ctx, agent.ID, agent.WorkspaceID, s)
 		if err != nil {
 			if !errors.Is(err, store.ErrDeviceNotFound) {
 				log.Printf("recording device %d sample failed: %v", s.DeviceID, err)
@@ -347,6 +365,7 @@ func (srv *Server) handleAgentDevices(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		accepted++
+		srv.sendDeviceAlerts(change)
 	}
 	if accepted > 0 {
 		// One event per batch: the console refreshes devices and their charts.

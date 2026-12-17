@@ -7,7 +7,8 @@ import (
 	"time"
 )
 
-// An agent that stops checking in while it runs a monitor is reported once,
+// An agent that stops checking in while it runs a monitor or polls a device is
+// reported once,
 // and its next heartbeat says it's back.
 func TestSilentAgentsAreClaimedOnce(t *testing.T) {
 	st := openTestStore(t, Config{BatchSize: 1, FlushInterval: 5 * time.Millisecond})
@@ -39,25 +40,38 @@ func TestSilentAgentsAreClaimedOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Both go quiet; only the one running a monitor matters.
-	if _, err := st.db.ExecContext(ctx, `UPDATE probe_agents SET last_seen_at = NOW() - INTERVAL '10 minutes' WHERE id IN ($1, $2)`, busy.ID, idle.ID); err != nil {
+	poller := enroll("poller", testEmail("enroll-poller"), testEmail("secret-poller"))
+	if _, err := st.SaveDevice(ctx, NetworkDevice{WorkspaceID: workspaceID, UserID: owner.ID, AgentID: &poller.ID, Name: "core", Address: "10.0.0.2",
+		Version: "2c", CredentialsEnc: "sealed", Enabled: true}, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// All go quiet; only the ones something depends on matter.
+	if _, err := st.db.ExecContext(ctx, `UPDATE probe_agents SET last_seen_at = NOW() - INTERVAL '10 minutes' WHERE id IN ($1, $2, $3)`, busy.ID, idle.ID, poller.ID); err != nil {
 		t.Fatal(err)
 	}
 	silent, err := st.ClaimSilentAgents(ctx, 3*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var found *SilentAgent
+	var found, polling *SilentAgent
 	for i := range silent {
 		if silent[i].ID == idle.ID {
-			t.Fatal("an agent with no monitors must not be reported")
+			t.Fatal("an agent with nothing to do must not be reported")
 		}
 		if silent[i].ID == busy.ID {
 			found = &silent[i]
 		}
+		if silent[i].ID == poller.ID {
+			polling = &silent[i]
+		}
 	}
 	if found == nil || found.Monitors != 1 || found.CreatorEmail != owner.Email || found.Hostname != "busy-host" {
 		t.Fatalf("expected the busy agent with its creator, got %+v", silent)
+	}
+
+	if polling == nil || polling.Monitors != 0 || polling.Devices != 1 {
+		t.Fatalf("expected the agent that only polls a device, got %+v", silent)
 	}
 
 	again, err := st.ClaimSilentAgents(ctx, 3*time.Minute)

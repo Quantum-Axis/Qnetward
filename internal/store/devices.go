@@ -43,6 +43,13 @@ type NetworkDevice struct {
 	Sys             json.RawMessage `json:"sys,omitempty"`
 	Interfaces      json.RawMessage `json:"interfaces,omitempty"`
 	CreatedAt       time.Time       `json:"created_at"`
+	// AlertUnreachable and AlertInterfaces say what to alert on; NotifyEmail
+	// gets those alerts besides the workspace's channels.
+	AlertUnreachable bool     `json:"alert_unreachable"`
+	AlertInterfaces  []string `json:"alert_interfaces"`
+	NotifyEmail      string   `json:"notify_email"`
+	// Alerts lists what is firing now.
+	Alerts []DeviceAlertFiring `json:"alerts"`
 	// OverPlan is set on lists when the workspace's plan doesn't cover this
 	// one, so it waits (see plan_caps.go).
 	OverPlan bool `json:"over_plan,omitempty"`
@@ -50,16 +57,27 @@ type NetworkDevice struct {
 
 const deviceColumns = `d.id, d.workspace_id, COALESCE(d.created_by, 0), d.agent_id, COALESCE(a.name, ''),
 	COALESCE(a.last_seen_at > NOW() - INTERVAL '90 seconds', FALSE), d.name, d.address, d.port, d.version, d.credentials_enc,
-	d.interval_seconds, d.enabled, d.status, d.last_polled_at, d.last_error, d.sys, d.interfaces, d.created_at`
+	d.interval_seconds, d.enabled, d.status, d.last_polled_at, d.last_error, d.sys, d.interfaces, d.created_at,
+	d.alert_unreachable, d.alert_interfaces, d.notify_email,
+	COALESCE((SELECT jsonb_agg(jsonb_build_object('interface', st.interface, 'firing_since', st.firing_since) ORDER BY st.interface)
+		FROM device_alert_states st WHERE st.device_id = d.id), '[]'::jsonb)`
 
 const deviceFrom = ` FROM network_devices d LEFT JOIN probe_agents a ON a.id = d.agent_id`
 
 func scanDevice(row interface{ Scan(...any) error }, d *NetworkDevice) error {
 	var agent sql.NullInt64
 	var polled sql.NullTime
-	var sys, ifs []byte
+	var sys, ifs, watched, alerts []byte
 	if err := row.Scan(&d.ID, &d.WorkspaceID, &d.UserID, &agent, &d.AgentName, &d.AgentOnline, &d.Name, &d.Address, &d.Port, &d.Version, &d.CredentialsEnc,
-		&d.IntervalSeconds, &d.Enabled, &d.Status, &polled, &d.LastError, &sys, &ifs, &d.CreatedAt); err != nil {
+		&d.IntervalSeconds, &d.Enabled, &d.Status, &polled, &d.LastError, &sys, &ifs, &d.CreatedAt,
+		&d.AlertUnreachable, &watched, &d.NotifyEmail, &alerts); err != nil {
+		return err
+	}
+	d.AlertInterfaces, d.Alerts = []string{}, []DeviceAlertFiring{}
+	if err := json.Unmarshal(watched, &d.AlertInterfaces); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(alerts, &d.Alerts); err != nil {
 		return err
 	}
 	if agent.Valid {
@@ -117,7 +135,7 @@ func validateDevice(d *NetworkDevice) error {
 	if d.IntervalSeconds < 30 || d.IntervalSeconds > 3600 {
 		return errors.New("poll every 30 seconds to 1 hour")
 	}
-	return nil
+	return validateDeviceAlerts(d)
 }
 
 // SaveDevice creates a device (ID 0) or updates one. An empty
@@ -143,6 +161,10 @@ func (s *Store) SaveDevice(ctx context.Context, d NetworkDevice, limit int) (Net
 			return NetworkDevice{}, errors.New("that agent isn't in this workspace")
 		}
 	}
+	watched, err := json.Marshal(d.AlertInterfaces)
+	if err != nil {
+		return NetworkDevice{}, err
+	}
 	var id int64
 	if d.ID == 0 {
 		if d.CredentialsEnc == "" {
@@ -157,18 +179,30 @@ func (s *Store) SaveDevice(ctx context.Context, d NetworkDevice, limit int) (Net
 				return NetworkDevice{}, ErrDeviceLimit
 			}
 		}
-		err = tx.QueryRowContext(ctx, `INSERT INTO network_devices (workspace_id, created_by, agent_id, name, address, port, version, credentials_enc, interval_seconds, enabled)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
-			d.WorkspaceID, nullableID(d.UserID), d.AgentID, d.Name, d.Address, d.Port, d.Version, d.CredentialsEnc, d.IntervalSeconds, d.Enabled).Scan(&id)
+		err = tx.QueryRowContext(ctx, `INSERT INTO network_devices (workspace_id, created_by, agent_id, name, address, port, version, credentials_enc, interval_seconds, enabled,
+				alert_unreachable, alert_interfaces, notify_email)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13) RETURNING id`,
+			d.WorkspaceID, nullableID(d.UserID), d.AgentID, d.Name, d.Address, d.Port, d.Version, d.CredentialsEnc, d.IntervalSeconds, d.Enabled,
+			d.AlertUnreachable, string(watched), d.NotifyEmail).Scan(&id)
 	} else {
 		// A device moved to new settings starts over: its old state no longer applies.
 		err = tx.QueryRowContext(ctx, `UPDATE network_devices SET
 				agent_id = $3, name = $4, address = $5, port = $6, version = $7,
 				credentials_enc = COALESCE(NULLIF($8, ''), credentials_enc),
 				interval_seconds = $9, enabled = $10,
+				alert_unreachable = $11, alert_interfaces = $12::jsonb, notify_email = $13, failed_polls = 0,
 				status = CASE WHEN address <> $5 OR port <> $6 OR version <> $7 OR $8 <> '' OR agent_id IS DISTINCT FROM $3 THEN 'unknown' ELSE status END
 			WHERE id = $1 AND workspace_id = $2 RETURNING id`,
-			d.ID, d.WorkspaceID, d.AgentID, d.Name, d.Address, d.Port, d.Version, d.CredentialsEnc, d.IntervalSeconds, d.Enabled).Scan(&id)
+			d.ID, d.WorkspaceID, d.AgentID, d.Name, d.Address, d.Port, d.Version, d.CredentialsEnc, d.IntervalSeconds, d.Enabled,
+			d.AlertUnreachable, string(watched), d.NotifyEmail).Scan(&id)
+		if err == nil {
+			// Drop alerts that no longer apply: switched off, unwatched, or
+			// about settings the device has moved on from.
+			_, err = tx.ExecContext(ctx, `DELETE FROM device_alert_states st USING network_devices d
+				WHERE st.device_id = $1 AND d.id = st.device_id AND (NOT d.enabled OR d.status = 'unknown'
+					OR (st.interface = '' AND NOT d.alert_unreachable)
+					OR (st.interface <> '' AND NOT d.alert_interfaces ? st.interface))`, id)
+		}
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return NetworkDevice{}, ErrDeviceNotFound
@@ -370,6 +404,7 @@ type DeviceChange struct {
 	OldStatus  string
 	NewStatus  string
 	Interfaces []DeviceIf // the previous interfaces, to compare
+	Alerts     []DeviceAlertChange
 }
 
 // RecordDeviceSample stores a poll from the agent that owns the device and
@@ -445,14 +480,19 @@ func (s *Store) RecordDeviceSample(ctx context.Context, agentID, workspaceID int
 		b, _ = json.Marshal(sm.Interfaces)
 		ifs = string(b)
 	}
-	if err := scanDevice(tx.QueryRowContext(ctx, `
+	var failed int
+	if err := scanDevice(scanWithExtra{tx.QueryRowContext(ctx, `
 		WITH upd AS (
 			UPDATE network_devices SET status = $2, last_polled_at = $3, last_error = $4,
+				failed_polls = CASE WHEN $2 = 'up' THEN 0 ELSE failed_polls + 1 END,
 				sys = COALESCE($5::jsonb, sys), interfaces = COALESCE($6::jsonb, interfaces)
 			WHERE id = $1 RETURNING *
 		)
-		SELECT `+strings.ReplaceAll(deviceColumns, "d.", "u.")+` FROM upd u LEFT JOIN probe_agents a ON a.id = u.agent_id`,
-		sm.DeviceID, ch.NewStatus, sm.At, sm.Error, sys, ifs), &ch.Device); err != nil {
+		SELECT `+strings.ReplaceAll(deviceColumns, "d.", "u.")+`, u.failed_polls FROM upd u LEFT JOIN probe_agents a ON a.id = u.agent_id`,
+		sm.DeviceID, ch.NewStatus, sm.At, sm.Error, sys, ifs), []any{&failed}}, &ch.Device); err != nil {
+		return DeviceChange{}, err
+	}
+	if ch.Alerts, err = deviceAlertChanges(ctx, tx, ch.Device, failed, ch.Interfaces, sm); err != nil {
 		return DeviceChange{}, err
 	}
 	return ch, tx.Commit()

@@ -30,11 +30,12 @@ const (
 	ChannelEventAgents       = "agents"
 	ChannelEventSecurity     = "security"
 	ChannelEventHosts        = "hosts"
+	ChannelEventDevices      = "devices"
 )
 
 var (
 	ChannelKinds  = []string{ChannelSlack, ChannelDiscord, ChannelTelegram, ChannelWebhook}
-	ChannelEvents = []string{ChannelEventMonitors, ChannelEventCertificates, ChannelEventAlertRules, ChannelEventAgents, ChannelEventSecurity, ChannelEventHosts}
+	ChannelEvents = []string{ChannelEventMonitors, ChannelEventCertificates, ChannelEventAlertRules, ChannelEventAgents, ChannelEventSecurity, ChannelEventHosts, ChannelEventDevices}
 )
 
 // MaxChannels caps the channels in one workspace.
@@ -90,7 +91,7 @@ func validateChannel(c *Channel) error {
 	events := make([]string, 0, len(c.Events))
 	for _, e := range c.Events {
 		if !slices.Contains(ChannelEvents, e) {
-			return errors.New("events must be monitors, certificates, or alert_rules")
+			return errors.New("events must be from: " + strings.Join(ChannelEvents, ", "))
 		}
 		if !slices.Contains(events, e) {
 			events = append(events, e)

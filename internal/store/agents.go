@@ -243,16 +243,18 @@ func (s *Store) AgentHeartbeat(ctx context.Context, secretHash string, info Agen
 	return a, tx.Commit()
 }
 
-// SilentAgent is an agent that stopped checking in while monitors depend on it.
+// SilentAgent is an agent that stopped checking in while monitors or
+// network devices depend on it.
 type SilentAgent struct {
 	Agent
 	Monitors     int
+	Devices      int
 	CreatorEmail string
 	CreatorName  string
 }
 
 // ClaimSilentAgents marks enrolled agents that haven't checked in for
-// silentFor and run at least one enabled monitor, and returns them. Each is
+// silentFor and run at least one enabled monitor or device, and returns them. Each is
 // returned once until it checks in again. It works across workspaces and runs
 // as the login role.
 func (s *Store) ClaimSilentAgents(ctx context.Context, silentFor time.Duration) ([]SilentAgent, error) {
@@ -263,9 +265,11 @@ func (s *Store) ClaimSilentAgents(ctx context.Context, silentFor time.Duration) 
 		UPDATE probe_agents a SET offline_since = a.last_seen_at
 		WHERE a.secret_hash IS NOT NULL AND a.offline_since IS NULL
 			AND a.last_seen_at < NOW() - make_interval(secs => $1)
-			AND EXISTS (SELECT 1 FROM monitor_locations l JOIN monitors m ON m.id = l.monitor_id WHERE l.agent_id = a.id AND m.enabled)
+			AND (EXISTS (SELECT 1 FROM monitor_locations l JOIN monitors m ON m.id = l.monitor_id WHERE l.agent_id = a.id AND m.enabled)
+				OR EXISTS (SELECT 1 FROM network_devices d WHERE d.agent_id = a.id AND d.enabled))
 		RETURNING `+agentColumns+`,
 			(SELECT COUNT(*) FROM monitor_locations l JOIN monitors m ON m.id = l.monitor_id WHERE l.agent_id = a.id AND m.enabled),
+			(SELECT COUNT(*) FROM network_devices d WHERE d.agent_id = a.id AND d.enabled),
 			COALESCE((SELECT u.email FROM users u WHERE u.id = a.created_by), ''),
 			COALESCE((SELECT u.name FROM users u WHERE u.id = a.created_by), '')`, silentFor.Seconds())
 	if err != nil {
@@ -276,13 +280,13 @@ func (s *Store) ClaimSilentAgents(ctx context.Context, silentFor time.Duration) 
 	for rows.Next() {
 		var sa SilentAgent
 		var extra struct {
-			n           int
+			n, devices  int
 			email, name string
 		}
-		if err := scanAgent(scanWithExtra{rows, []any{&extra.n, &extra.email, &extra.name}}, &sa.Agent); err != nil {
+		if err := scanAgent(scanWithExtra{rows, []any{&extra.n, &extra.devices, &extra.email, &extra.name}}, &sa.Agent); err != nil {
 			return nil, err
 		}
-		sa.Monitors, sa.CreatorEmail, sa.CreatorName = extra.n, extra.email, extra.name
+		sa.Monitors, sa.Devices, sa.CreatorEmail, sa.CreatorName = extra.n, extra.devices, extra.email, extra.name
 		out = append(out, sa)
 	}
 	return out, rows.Err()

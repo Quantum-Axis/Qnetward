@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"qnetward/internal/platform/mailer"
@@ -88,28 +89,41 @@ func agentOfflineAlert(a store.SilentAgent, dashboardURL string) mailer.AlertEma
 	if a.LastSeenAt != nil {
 		since = a.LastSeenAt.UTC().Format("15:04 UTC on 2 Jan")
 	}
-	monitors := "Its monitor isn't"
-	if a.Monitors != 1 {
-		monitors = fmt.Sprintf("Its %d monitors aren't", a.Monitors)
-	}
 	return mailer.AlertEmailInput{
 		To:       a.CreatorEmail,
 		Name:     a.CreatorName,
 		Severity: "critical",
 		Title:    a.Name + " is offline",
-		Summary: fmt.Sprintf("The probe agent %s hasn't checked in since %s. %s being checked until it's back. "+
-			"Check that the machine is on and can reach Qnetward over HTTPS.", agentLabel(a.Agent), since, monitors),
+		Summary: fmt.Sprintf("The probe agent %s hasn't checked in since %s. Until it's back, nothing is checking its %s. "+
+			"Check that the machine is on and can reach Qnetward over HTTPS.", agentLabel(a.Agent), since, agentWork(a.Monitors, a.Devices)),
 		Target:       agentLabel(a.Agent),
 		TriggeredAt:  time.Now().UTC(),
 		DashboardURL: dashboardURL,
 	}
 }
 
+// agentWork names what depends on an agent, such as "2 monitors and 1 network device".
+func agentWork(monitors, devices int) string {
+	var parts []string
+	for _, p := range []struct {
+		n    int
+		what string
+	}{{monitors, "monitor"}, {devices, "network device"}} {
+		switch {
+		case p.n == 1:
+			parts = append(parts, "1 "+p.what)
+		case p.n > 1:
+			parts = append(parts, fmt.Sprintf("%d %ss", p.n, p.what))
+		}
+	}
+	return strings.Join(parts, " and ")
+}
+
 func agentOnlineAlert(a store.Agent, dashboardURL string) mailer.AlertEmailInput {
 	return mailer.AlertEmailInput{
 		Severity:     "success",
 		Title:        a.Name + " is back online",
-		Summary:      fmt.Sprintf("The probe agent %s is checking in again, and its monitors are running.", agentLabel(a)),
+		Summary:      fmt.Sprintf("The probe agent %s is checking in again and has picked its work back up.", agentLabel(a)),
 		Target:       agentLabel(a),
 		TriggeredAt:  time.Now().UTC(),
 		DashboardURL: dashboardURL,

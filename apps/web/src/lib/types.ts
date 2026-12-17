@@ -581,7 +581,7 @@ export type RuntimeHealthResponse = {
 };
 
 export type ChannelKind = "slack" | "discord" | "telegram" | "webhook";
-export type ChannelEvent = "monitors" | "certificates" | "alert_rules" | "agents" | "security" | "hosts";
+export type ChannelEvent = "monitors" | "certificates" | "alert_rules" | "agents" | "security" | "hosts" | "devices";
 
 export type NotificationChannel = {
   id: number;
@@ -1056,6 +1056,12 @@ export type NetworkDevice = {
   sys?: { descr: string; object_id: string; uptime_s: number; name: string; location: string; contact: string } | null;
   interfaces?: DeviceInterface[] | null;
   created_at: string;
+  alert_unreachable: boolean;
+  /** Names of the interfaces that alert when they go down. */
+  alert_interfaces: string[];
+  notify_email: string;
+  /** What is firing now; an empty interface means the device is unreachable. */
+  alerts: { interface: string; firing_since: string }[];
   credentials: { community_set?: boolean; username?: string; auth_protocol?: string; priv_protocol?: string };
   /** The plan doesn't cover this one now, so it waits. */
   over_plan?: boolean;

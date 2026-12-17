@@ -32,6 +32,7 @@ const NOTICE_GROUP: Record<string, string> = {
   alert_rules: "alert.changed",
   agents: "agent.changed",
   hosts: "host.changed",
+  devices: "device.changed",
   security: "security.changed",
 };
 
